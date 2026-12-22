@@ -830,8 +830,9 @@ async function startApp() {
   updateCustomerSelect(); renderCategories(); renderSaleProducts(); renderCart(); renderSettings();
   if (!offlineMode) {
     if (!state.products.length) $('sale-note').textContent = 'กำลังโหลดสินค้าครั้งแรก...';
-    await refreshFromServer({ throttleMs: 0 });
-    $('sale-note').textContent = '';
+    const loaded = await refreshFromServer({ throttleMs: 0 });
+    $('sale-note').textContent = !loaded ? `โหลดสินค้าจากเซิร์ฟเวอร์ไม่สำเร็จ: ${$('sync-now').title || 'กรุณาตรวจอินเทอร์เน็ต'}`
+      : state.products.length ? '' : 'เชื่อมต่อได้ แต่ไม่พบสินค้าในฐานข้อมูลสำหรับบัญชีนี้';
   }
   await safeSync();
   pruneSyncedBills().catch(error => console.warn('[SMART-POS] prune:', error.message || error));
