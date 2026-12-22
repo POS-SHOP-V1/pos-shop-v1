@@ -8,7 +8,7 @@ const SHELL = [
   './', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png',
   './src/app.js', './src/core/config.js', './src/core/device.js',
   './src/data/idb.js', './src/data/repository.js', './src/data/supabase.js',
-  './src/services/sync-engine.js'
+  './src/services/sync-engine.js', './src/services/image-import.js'
 ];
 const CDN_HOSTS = ['unpkg.com', 'cdn.jsdelivr.net'];
 

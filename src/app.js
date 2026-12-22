@@ -3,6 +3,7 @@ import { loadLocalState, saveState, getState, pullMasterData, addProduct, addCus
 import { getSupabaseConfig, saveSupabaseConfig, getSupabase, getSession, signIn, signOut, bootstrapOwner } from './data/supabase.js';
 import { getDeviceId } from './core/device.js';
 import { enqueueOperation, flushSync, syncStatus, listQueuedOperations, retryQueuedOperation, removeQueuedOperation } from './services/sync-engine.js';
+import { importImages } from './services/image-import.js';
 import { queueList, queueClear, queueAdd, TABLES } from './data/idb.js';
 
 const $ = id => document.getElementById(id);
@@ -1103,6 +1104,22 @@ async function init() {
   $('hold-bill').onclick = () => holdCurrentBill();
   $('recall-bill').onclick = () => recallHeldBill();
   initBulk();
+  $('image-import').onclick = () => navigator.onLine ? $('image-import-file').click() : alert('ต้องออนไลน์ก่อนนำเข้ารูป');
+  $('image-import-file').onchange = async event => {
+    const files = [...event.target.files]; event.target.value = '';
+    if (!files.length) return;
+    const root = $('modal-root');
+    root.innerHTML = '<div class="modal"><div class="modal-box stack"><b>นำเข้ารูปสินค้า</b><div id="image-progress">กำลังเตรียม...</div><div class="muted">เปิดหน้านี้ค้างไว้และอย่าให้จอดับ</div></div></div>';
+    try {
+      await refreshFromServer({ throttleMs: 0 });
+      const r = await importImages({ files, products: state.products, client: await getSupabase(),
+        save: products => saveState({ products, meta: false }), progress: text => { $('image-progress').textContent = text; } });
+      bumpDataVersion(); renderSaleProducts(); renderProducts();
+      const report = [`สำเร็จ ${r.done} รูป · มีรูปอยู่แล้ว ${r.skipped} · จับคู่ไม่ได้ ${r.unmatched.length} · ผิดพลาด ${r.failed.length}`, ...r.failed, ...r.unmatched].join('\n');
+      root.innerHTML = `<div class="modal"><div class="modal-box stack"><b>ผลการนำเข้ารูป</b><textarea class="field" rows="12" readonly>${esc(report)}</textarea><button class="btn primary" id="image-done">ปิด</button></div></div>`;
+      $('image-done').onclick = () => { root.innerHTML = ''; };
+    } catch (error) { root.innerHTML = ''; alert(error.message || String(error)); }
+  };
   $('product-add').onclick = addProductDialog;
   $('customer-add').onclick = addCustomerDialog;
   $('supplier-add').onclick = addSupplierDialog;
