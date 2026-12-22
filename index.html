@@ -7,8 +7,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="SMART-POS">
-  <meta name="description" content="SMART-POS v1.0.0 โปรแกรมขายสินค้า">
-  <title>SMART-POS v1.0.0</title>
+  <meta name="description" content="SMART-POS v1.0.1 โปรแกรมขายสินค้า">
+  <title>SMART-POS v1.0.1</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-192.png">
@@ -25,7 +25,7 @@
 <body>
   <div id="auth-screen" class="auth-wrap">
     <div class="card stack">
-      <div><div class="brand" style="color:#172554;font-size:23px">SMART-POS <span style="color:#2563eb">v1.0.0</span></div><div class="muted" style="font-size:13px">ระบบขายสินค้า • เจ้าของร้าน</div></div>
+      <div><div class="brand" style="color:#172554;font-size:23px">SMART-POS <span style="color:#2563eb">v1.0.1</span></div><div class="muted" style="font-size:13px">ระบบขายสินค้า • เจ้าของร้าน</div></div>
       <div id="auth-config" class="stack">
         <label class="stack"><span class="muted">Supabase Project URL</span><input id="cfg-url" class="field" placeholder="https://xxxx.supabase.co" autocomplete="url"></label>
         <label class="stack"><span class="muted">Supabase anon / publishable key</span><input id="cfg-key" class="field" placeholder="eyJ..." autocomplete="off"></label>
@@ -42,13 +42,14 @@
   </div>
 
   <div id="app-shell" class="hidden">
-    <header class="topbar"><div><div class="brand">SMART-POS <span style="color:#93c5fd">v1.0.0</span></div><div class="subtle" id="store-label">ระบบขายสินค้า</div></div><div class="row"><span><i id="network-dot" class="online"></i><span id="network-label" class="subtle">กำลังตรวจสอบ</span></span><button class="btn small" id="sync-now">ซิงก์</button></div></header>
+    <header class="topbar"><div><div class="brand">SMART-POS <span style="color:#93c5fd">v1.0.1</span></div><div class="subtle" id="store-label">ระบบขายสินค้า</div></div><div class="row"><span><i id="network-dot" class="online"></i><span id="network-label" class="subtle">กำลังตรวจสอบ</span></span><button class="btn small" id="sync-now">ซิงก์</button></div></header>
     <main>
       <section id="page-sale" class="page active">
-        <div class="section-head"><h1>ขายสินค้า</h1><span id="daily-status" class="status-pill">กำลังโหลด</span></div>
+        <div class="section-head"><h1>ขายสินค้า</h1></div>
         <div class="row" style="margin-bottom:10px"><input id="sale-search" class="field grow" placeholder="ค้นหาชื่อ / รหัส / บาร์โค้ด"><label class="row muted" style="font-size:12px">คอลัมน์<select id="product-grid-size" class="field" style="width:72px;padding:8px"><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label><button class="btn" id="scan-open">สแกน</button></div>
         <div class="row"><button class="btn small" id="category-left">‹</button><div id="sale-categories" class="category-strip grow"></div><button class="btn small" id="category-right">›</button></div>
         <div id="sale-products" class="grid-products"></div>
+        <div id="sale-pager" class="row between hidden" style="margin-top:12px"><button class="btn small" id="sale-page-prev">ก่อนหน้า</button><span id="sale-page-label" class="muted" style="font-size:12px;text-align:center"></span><button class="btn small" id="sale-page-next">ถัดไป</button></div>
       </section>
       <section id="page-products" class="page">
         <div class="section-head"><h1>จัดการสินค้า</h1><button class="btn primary" id="product-add">+ เพิ่มสินค้า</button></div>
@@ -67,15 +68,15 @@
         <div class="card stack" style="margin-top:12px"><b>ประวัติรับสินค้า</b><div class="table-wrap"><table><thead><tr><th>เอกสาร</th><th>วันที่</th><th>ยอดรวม</th><th>สถานะซิงก์</th></tr></thead><tbody id="purchase-history"></tbody></table></div></div>
       </section>
       <section id="page-reports" class="page">
-        <div class="section-head"><h1>สรุปรายวัน</h1><div class="row"><button class="btn" id="cash-entry-add">รายรับ/รายจ่าย</button><button class="btn" id="close-day">ปิดร้าน / สรุปยอด</button></div></div>
+        <div class="section-head"><h1>สรุปรายวัน</h1><div class="row"><button class="btn" id="cash-entry-add">รายรับ/รายจ่าย</button></div></div>
         <div class="stat-grid"><div class="stat"><span class="muted">ยอดขายวันนี้</span><strong id="report-sales">฿0.00</strong></div><div class="stat"><span class="muted">จำนวนบิล</span><strong id="report-bills">0</strong></div><div class="stat"><span class="muted">เงินสดรับ</span><strong id="report-cash">฿0.00</strong></div><div class="stat"><span class="muted">เงินโอน</span><strong id="report-transfer">฿0.00</strong></div></div>
-        <div class="card stack" style="margin-top:12px"><div class="row between"><b>ทะเบียนเงินสดประจำวัน</b><span id="register-state" class="muted">-</span></div><div class="row between"><span class="muted">เงินทอนเริ่มต้น</span><b id="opening-cash">฿0.00</b></div><div class="row between"><span class="muted">เงินสดคาดหวัง</span><b id="expected-cash">฿0.00</b></div></div>
-        <div class="card stack" style="margin-top:12px"><b>ประวัติการขายและคืนสินค้า</b><div class="table-wrap"><table><thead><tr><th>เลขที่บิล</th><th>ยอดสุทธิ</th><th>ชำระโดย</th><th>สถานะ</th><th></th></tr></thead><tbody id="sales-history"></tbody></table></div></div>
-        <div class="card stack" style="margin-top:12px"><b>สรุปทะเบียนเงินสดย้อนหลัง</b><div class="table-wrap"><table><thead><tr><th>วันที่</th><th>สถานะ</th><th>เงินทอน</th><th>เงินสดปิดร้าน</th></tr></thead><tbody id="shift-history"></tbody></table></div></div>
+        <div class="card stack" style="margin-top:12px"><div class="row between"><b>เงินสดวันนี้ (เข้า-ออกสุทธิ)</b><span id="report-source" class="muted" style="font-size:12px">-</span></div><div class="row between"><span class="muted">เงินสดเข้า</span><b id="cash-in">฿0.00</b></div><div class="row between"><span class="muted">เงินสดออก</span><b id="cash-out">฿0.00</b></div><div class="row between"><span class="muted">สุทธิ</span><b id="cash-net">฿0.00</b></div></div>
+        <div class="card stack" style="margin-top:12px"><b>ประวัติการขายและคืนสินค้า</b><div class="table-wrap"><table><thead><tr><th>เลขที่บิล</th><th>ยอดสุทธิ</th><th>ชำระโดย</th><th>สถานะ</th><th></th></tr></thead><tbody id="sales-history"></tbody></table></div><button class="btn hidden" id="history-more">โหลดบิลเก่าเพิ่ม</button></div>
+        <div class="card stack" style="margin-top:12px"><b>สรุปรายวันย้อนหลัง 14 วัน</b><div class="table-wrap"><table><thead><tr><th>วันที่</th><th>บิล</th><th>ยอดขายสุทธิ</th><th>เงินสดสุทธิ</th></tr></thead><tbody id="daily-summary"></tbody></table></div></div>
       </section>
       <section id="page-settings" class="page">
         <div class="section-head"><h1>ตั้งค่า</h1></div>
-        <div class="stack"><div class="card stack"><b>ข้อมูลร้าน</b><input id="store-name" class="field" placeholder="ชื่อร้าน"><input id="store-address" class="field" placeholder="ที่อยู่ร้าน"><input id="promptpay-id" class="field" placeholder="เลขพร้อมเพย์"><button class="btn primary" id="save-store">บันทึกข้อมูลร้าน</button></div><div class="card stack"><b>การขายและสต็อก</b><label class="row"><input id="prevent-negative-stock" type="checkbox"> <span>ป้องกันการขายเกินสต็อก</span></label></div><div class="card stack"><b>หมวดหมู่สินค้า</b><div class="row"><input id="category-name" class="field grow" placeholder="ชื่อหมวดหมู่"><select id="category-parent" class="field"><option value="">หมวดหมู่หลัก</option></select><button class="btn" id="category-add">เพิ่ม</button></div><div id="category-list" class="stack"></div></div><div class="card stack"><b>สำรองและกู้คืนข้อมูล</b><div class="row"><button class="btn grow" id="backup-data">สำรองข้อมูล</button><button class="btn grow" id="restore-data">กู้คืนข้อมูล</button><input id="restore-file" type="file" accept="application/json,.json" hidden></div><div class="muted" style="font-size:12px">ไฟล์สำรองรวมข้อมูลในเครื่องและคิวที่ยังไม่ซิงก์</div></div><div class="card stack"><b>อุปกรณ์ที่ใช้งาน</b><div id="device-info" class="muted"></div><button class="btn danger" id="sign-out">ออกจากระบบ</button></div></div>
+        <div class="stack"><div class="card stack"><b>ข้อมูลร้าน</b><input id="store-name" class="field" placeholder="ชื่อร้าน"><input id="store-address" class="field" placeholder="ที่อยู่ร้าน"><input id="promptpay-id" class="field" placeholder="เลขพร้อมเพย์"><button class="btn primary" id="save-store">บันทึกข้อมูลร้าน</button></div><div class="card stack"><b>การขายและสต็อก</b><label class="row"><input id="prevent-negative-stock" type="checkbox"> <span>ป้องกันการขายเกินสต็อก</span></label></div><div class="card stack"><b>หมวดหมู่สินค้า</b><div class="row"><input id="category-name" class="field grow" placeholder="ชื่อหมวดหมู่"><select id="category-parent" class="field"><option value="">หมวดหมู่หลัก</option></select><button class="btn" id="category-add">เพิ่ม</button></div><div id="category-list" class="stack"></div></div><div class="card stack"><b>สำรองและกู้คืนข้อมูล</b><div class="row"><button class="btn grow" id="backup-data">สำรองข้อมูล</button><button class="btn grow" id="restore-data">กู้คืนข้อมูล</button><input id="restore-file" type="file" accept="application/json,.json" hidden></div><div class="muted" style="font-size:12px">ไฟล์สำรองรวมข้อมูลในเครื่องและคิวที่ยังไม่ซิงก์</div></div><div class="card stack"><b>อุปกรณ์ที่ใช้งาน</b><div id="device-info" class="muted"></div><button class="btn" id="full-refresh">ดึงข้อมูลสินค้าทั้งหมดใหม่</button><button class="btn danger" id="sign-out">ออกจากระบบ</button></div></div>
       </section>
     </main>
     <nav class="bottom-nav"><button class="nav-btn active" data-page="sale"><b>▦</b>ขาย</button><button class="nav-btn" data-page="products"><b>▤</b>สินค้า</button><button class="nav-btn" data-page="customers"><b>♙</b>ลูกค้า</button><button class="nav-btn" data-page="purchasing"><b>▣</b>จัดซื้อ</button><button class="nav-btn" data-page="reports"><b>▥</b>สรุป</button><button class="nav-btn" data-page="settings"><b>⚙</b>ตั้งค่า</button></nav>

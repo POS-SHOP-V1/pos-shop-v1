@@ -1,9 +1,9 @@
-import { APP_VERSION, money, newId, roundMoney, todayKey } from './core/config.js';
-import { loadLocalState, saveState, getState, pullMasterData, addProduct, addCustomer, addSupplier, addCategory, addToCart, cartTotals, applyLocalSale } from './data/repository.js';
+import { APP_VERSION, SCHEMA_VERSION, money, newId, roundMoney, todayKey } from './core/config.js';
+import { loadLocalState, saveState, getState, pullMasterData, addProduct, addCustomer, addSupplier, addCategory, addToCart, cartTotals, applyLocalSale, getDataVersion, bumpDataVersion, pruneSyncedBills } from './data/repository.js';
 import { getSupabaseConfig, saveSupabaseConfig, getSupabase, getSession, signIn, signOut, bootstrapOwner } from './data/supabase.js';
-import { ensureDailyRegister, getDeviceId } from './services/daily-register.js';
+import { getDeviceId } from './core/device.js';
 import { enqueueOperation, flushSync, syncStatus, listQueuedOperations, retryQueuedOperation, removeQueuedOperation } from './services/sync-engine.js';
-import { queueList, queueClear, queueAdd } from './data/idb.js';
+import { queueList, queueClear, queueAdd, TABLES } from './data/idb.js';
 
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -12,6 +12,7 @@ let activePage = 'sale';
 let activeCategory = null;
 let ownerId = null;
 let productPage = 1;
+const debounce = (fn, ms) => { let timer; return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); }; };
 
 function showMessage(message, isError = false) {
   const node = $('auth-message');
@@ -61,36 +62,89 @@ function renderCategories() {
     ...children.map(c => `<button class="chip ${activeCategory === c.id ? 'active' : ''}" data-category="${esc(c.id)}">↳ ${esc(c.name)}</button>`)
   ];
   $('sale-categories').innerHTML = buttons.join('');
-  $('sale-categories').querySelectorAll('[data-category]').forEach(button => button.addEventListener('click', () => {
-    activeCategory = button.dataset.category || null;
-    renderCategories(); renderSaleProducts();
-  }));
+}
+
+function selectCategory(id) {
+  activeCategory = id || null;
+  salePage = 1;
+  renderCategories(); renderSaleProducts();
+}
+
+// ---- หน้าขาย: ดัชนีค้นหา + แสดงทีละหน้า ----
+// สร้างข้อความค้นหา (ตัวพิมพ์เล็ก) ของทุกรุ่นสินค้าไว้ล่วงหน้าครั้งเดียว แล้วสร้างใหม่เฉพาะตอนข้อมูลสินค้าเปลี่ยน
+// (ตัวนับ getDataVersion) แทนการวนทุกสินค้าและแปลงตัวพิมพ์ทุกฟิลด์ทุกครั้งที่พิมพ์/กด
+const SALE_PAGE_SIZE = 48;
+let salePage = 1;
+const saleIndex = { version: -1, rows: [], byVariant: new Map() };
+
+function buildSaleIndex() {
+  const rows = [], byVariant = new Map();
+  for (const product of state.products) {
+    if (product.active === false) continue;
+    for (const variant of product.variants || []) {
+      if (variant.active === false) continue;
+      const text = [product.name, product.code, variant.name, variant.barcode, variant.sku, ...(variant.fractions || []).flatMap(f => [f.name, f.barcode])]
+        .map(v => String(v || '')).join('\u0001').toLocaleLowerCase('th');
+      const entry = { product, variant, text };
+      rows.push(entry); byVariant.set(variant.id, entry);
+    }
+  }
+  saleIndex.rows = rows; saleIndex.byVariant = byVariant; saleIndex.version = getDataVersion();
+}
+
+function ensureSaleIndex() { if (saleIndex.version !== getDataVersion()) buildSaleIndex(); }
+
+function saleCardHtml({ product, variant }) {
+  return `
+    <div class="product-card">
+      <button class="product-main" data-add="${esc(variant.id)}" style="display:block;width:100%;padding:0;text-align:left;background:transparent;color:inherit">
+        ${product.imageUrl ? `<img src="${esc(product.imageUrl)}" alt="${esc(product.name)}" loading="lazy" decoding="async">` : '<div style="height:105px;display:grid;place-items:center;background:#eff6ff;font-size:30px">📦</div>'}
+        <div class="pbody"><div class="pname">${esc(product.name)}${variant.name && variant.name !== 'ปกติ' ? ` · ${esc(variant.name)}` : ''}</div><div class="price">${money(variant.price)}</div><div class="stock">คงเหลือ ${Number(variant.stock || 0).toLocaleString('th-TH')}</div></div>
+      </button>
+      ${(variant.fractions || []).length ? `<div style="padding:0 8px 8px;display:grid;gap:5px">${variant.fractions.map(f => `<button class="chip" data-add-fraction="${esc(f.id)}" data-variant="${esc(variant.id)}">✂ ${esc(f.name)} · ${money(f.price)}</button>`).join('')}</div>` : ''}
+    </div>`;
 }
 
 function renderSaleProducts() {
-  const query = $('sale-search').value.trim().toLocaleLowerCase('th');
-  const products = state.products.filter(p => p.active !== false && (!activeCategory || (p.categoryIds || []).some(id => id === activeCategory || state.categories.some(c => c.id === id && c.parentId === activeCategory))));
-  const rows = products.flatMap(product => (product.variants || []).filter(v => v.active !== false).map(variant => ({ product, variant })));
-  const filtered = rows.filter(({product, variant}) => !query || [product.name, product.code, variant.name, variant.barcode, variant.sku, ...(variant.fractions || []).flatMap(f => [f.name,f.barcode])].some(v => String(v || '').toLocaleLowerCase('th').includes(query)));
-  $('sale-products').innerHTML = filtered.length ? filtered.map(({product, variant}) => `
-    <div class="product-card">
-      <button class="product-main" data-add="${esc(variant.id)}" data-product="${esc(product.id)}" style="display:block;width:100%;padding:0;text-align:left;background:transparent;color:inherit">
-        ${product.imageUrl ? `<img src="${esc(product.imageUrl)}" alt="${esc(product.name)}" loading="lazy">` : '<div style="height:105px;display:grid;place-items:center;background:#eff6ff;font-size:30px">📦</div>'}
-        <div class="pbody"><div class="pname">${esc(product.name)}${variant.name && variant.name !== 'ปกติ' ? ` · ${esc(variant.name)}` : ''}</div><div class="price">${money(variant.price)}</div><div class="stock">คงเหลือ ${Number(variant.stock || 0).toLocaleString('th-TH')}</div></div>
-      </button>
-      ${(variant.fractions || []).length ? `<div style="padding:0 8px 8px;display:grid;gap:5px">${variant.fractions.map(f => `<button class="chip" data-add-fraction="${esc(f.id)}" data-variant="${esc(variant.id)}" data-product="${esc(product.id)}">✂ ${esc(f.name)} · ${money(f.price)}</button>`).join('')}</div>` : ''}
-    </div>`).join('') : '<div class="empty" style="grid-column:1/-1">ไม่พบสินค้า</div>';
-  $('sale-products').querySelectorAll('[data-add]').forEach(button => button.addEventListener('click', () => {
-    const product = state.products.find(p => p.id === button.dataset.product);
-    const variant = product?.variants.find(v => v.id === button.dataset.add);
-    if (product && variant) { addToCart(variant, product); saveState(); renderCart(); animateCart(); }
-  }));
-  $('sale-products').querySelectorAll('[data-add-fraction]').forEach(button => button.addEventListener('click', () => {
-    const product = state.products.find(p => p.id === button.dataset.product);
-    const variant = product?.variants.find(v => v.id === button.dataset.variant);
-    const fraction = variant?.fractions?.find(f => f.id === button.dataset.addFraction);
-    if (product && variant && fraction) { addToCart(variant, product, fraction); saveState(); renderCart(); animateCart(); }
-  }));
+  ensureSaleIndex();
+  const tokens = $('sale-search').value.trim().toLocaleLowerCase('th').split(/\s+/).filter(Boolean);
+  let categorySet = null;
+  if (activeCategory) {
+    categorySet = new Set([activeCategory]);
+    for (const c of state.categories) if (c.parentId === activeCategory) categorySet.add(c.id);
+  }
+  const filtered = saleIndex.rows.filter(({ product, text }) =>
+    (!categorySet || (product.categoryIds || []).some(id => categorySet.has(id))) && tokens.every(token => text.includes(token)));
+  const pageCount = Math.max(1, Math.ceil(filtered.length / SALE_PAGE_SIZE));
+  salePage = Math.min(Math.max(1, salePage), pageCount);
+  const first = (salePage - 1) * SALE_PAGE_SIZE;
+  const visible = filtered.slice(first, first + SALE_PAGE_SIZE);
+  $('sale-products').innerHTML = visible.length ? visible.map(saleCardHtml).join('') : '<div class="empty" style="grid-column:1/-1">ไม่พบสินค้า</div>';
+  $('sale-page-label').textContent = `แสดง ${filtered.length ? first + 1 : 0}-${first + visible.length} จาก ${filtered.length.toLocaleString('th-TH')} รายการ · หน้า ${salePage}/${pageCount}`;
+  $('sale-page-prev').disabled = salePage <= 1;
+  $('sale-page-next').disabled = salePage >= pageCount;
+  $('sale-pager').classList.toggle('hidden', filtered.length <= SALE_PAGE_SIZE);
+}
+
+function changeSalePage(delta) {
+  salePage = Math.max(1, salePage + delta);
+  renderSaleProducts();
+  $('sale-products').scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+
+// ผูกคลิกครั้งเดียวที่กริด (event delegation) แทนการผูกปุ่มทุกใบทุกครั้งที่วาดใหม่
+function handleSaleGridClick(event) {
+  const fractionButton = event.target.closest('[data-add-fraction]');
+  const addButton = fractionButton ? null : event.target.closest('[data-add]');
+  const variantId = fractionButton?.dataset.variant || addButton?.dataset.add;
+  if (!variantId) return;
+  ensureSaleIndex();
+  const entry = saleIndex.byVariant.get(variantId);
+  if (!entry) return;
+  const fraction = fractionButton ? entry.variant.fractions?.find(f => f.id === fractionButton.dataset.addFraction) : null;
+  if (fractionButton && !fraction) return;
+  addToCart(entry.variant, entry.product, fraction);
+  saveState(); renderCart(); animateCart();
 }
 
 function renderCart() {
@@ -149,7 +203,7 @@ async function adjustStock(variantId) {
   const opRef = newId();
   variant.stock = mode === 'SET' ? value : Number(variant.stock || 0) + value;
   await enqueueOperation({ type:'adjust-stock', args:{ p_variant_id:variantId, p_mode:mode, p_value:value, p_reason:reason, p_op_ref:opRef } });
-  await saveState(); renderProducts(); renderSaleProducts(); await safeSync();
+  await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
 }
 
 async function deactivateProduct(id) {
@@ -157,7 +211,8 @@ async function deactivateProduct(id) {
   if (!product || !confirm(`ปิดใช้งานสินค้า “${product.name}” หรือไม่? ประวัติการขายเดิมจะยังคงอยู่`)) return;
   product.active = false; product.dirty = false; product.serverSynced = true;
   await enqueueOperation({ type:'delete-entity', args:{ p_kind:'product', p_id:id, p_note:'ปิดใช้งานจากหน้าจัดการสินค้า' } });
-  await saveState(); renderProducts(); renderSaleProducts(); await safeSync();
+  bumpDataVersion();
+  await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
 }
 
 function renderCustomers() {
@@ -199,8 +254,8 @@ function addSupplierDialog() {
     <label class="stack">ชื่อผู้จำหน่าย<input class="field" name="name" required></label>
     <label class="stack">โทรศัพท์<input class="field" name="phone"></label>
     <label class="stack">ที่อยู่<textarea class="field" name="address" rows="2"></textarea></label>`, async form => {
-      addSupplier({ name:form.get('name'), phone:form.get('phone'), address:form.get('address') });
-      await saveState(); renderPurchasing(); await safeSync();
+      const supplier = addSupplier({ name:form.get('name'), phone:form.get('phone'), address:form.get('address') });
+      await saveState({ suppliers:[supplier], meta:false }); await safeSync(); await renderPurchasing();
     });
 }
 
@@ -238,17 +293,23 @@ function receiveGoodsDialog() {
       }
       const args = { p_client_ref:clientRef, p_supplier_id:supplierId, p_doc_ref:String(form.get('docRef') || '').trim() || null, p_terms:Number(form.get('terms') || 0), p_received_at:new Date(form.get('receivedAt') || Date.now()).toISOString(), p_items:items.map(({product_id,variant_id,quantity,unit_cost}) => ({product_id,variant_id,quantity,unit_cost})), p_delivery_note_paths:paths };
       let total = 0;
+      const touchedProducts = new Map();
       for (const item of items) {
-        const variant = state.products.find(p => p.id === item.product_id)?.variants.find(v => v.id === item.variant_id);
+        const product = state.products.find(p => p.id === item.product_id);
+        const variant = product?.variants.find(v => v.id === item.variant_id);
         if (!variant) continue;
         const oldQty = Math.max(Number(variant.stock || 0),0), oldCost = Number(variant.costPrice || 0);
         variant.stock = Number(variant.stock || 0) + item.quantity;
         variant.costPrice = oldQty + item.quantity > 0 ? Number((((oldQty * oldCost) + (item.quantity * item.unit_cost)) / (oldQty + item.quantity)).toFixed(4)) : item.unit_cost;
         total += item.quantity * item.unit_cost;
+        touchedProducts.set(product.id, product);
       }
-      state.purchaseHistory.unshift({ clientRef, docRef:args.p_doc_ref, receivedAt:args.p_received_at, total, syncStatus:'pending' });
+      const purchase = { clientRef, docRef:args.p_doc_ref, receivedAt:args.p_received_at, total, syncStatus:'pending' };
+      state.purchaseHistory.unshift(purchase);
       await enqueueOperation({ type:'receive-goods', args });
-      await saveState(); renderProducts(); renderSaleProducts(); renderPurchasing(); await safeSync(); await renderPurchasing();
+      await saveState({ products:[...touchedProducts.values()], purchaseHistory:[purchase], meta:false });
+      renderProducts(); renderSaleProducts();
+      await safeSync(); await renderPurchasing();
     });
 }
 
@@ -257,86 +318,120 @@ async function payPayable(payableId) {
   if (!payable || payable.status !== 'UNPAID') return;
   const method = (prompt('วิธีชำระ: CASH หรือ TRANSFER', 'CASH') || 'CASH').toUpperCase();
   if (!['CASH','TRANSFER'].includes(method)) return alert('วิธีชำระไม่ถูกต้อง');
-  if (method === 'CASH' && (!state.currentShift?.shift_id || state.currentShift.status !== 'OPEN')) return alert('ไม่มีทะเบียนเงินสดที่เปิดอยู่');
-  const opRef = newId(), localId = newId();
-  const paymentShiftId = method === 'CASH' ? state.currentShift.shift_id : null;
-  const entry = { id:localId, operationRef:opRef, shiftId:paymentShiftId, type:'AP_PAYMENT', income:0, expense:method === 'CASH' ? Number(payable.amount || 0) : 0, description:`จ่ายเจ้าหนี้ ${payable.doc_ref || payable.id}`, createdAt:new Date().toISOString(), syncStatus:'pending' };
+  const opRef = newId(), localId = newId(), at = new Date().toISOString();
+  const entry = { id:localId, operationRef:opRef, type:'AP_PAYMENT', income:0, expense:method === 'CASH' ? Number(payable.amount || 0) : 0, description:`จ่ายเจ้าหนี้ ${payable.doc_ref || payable.id}`, createdAt:at, syncStatus:'pending' };
   state.cashEntries.unshift(entry);
   payable.status = 'PAID_PENDING';
-  await enqueueOperation({ type:'pay-payable', localId, args:{ p_payable_id:payableId, p_shift_id:paymentShiftId, p_op_ref:opRef, p_payment_method:method } });
-  await saveState(); renderPurchasing(); await renderReports(); await safeSync();
+  await enqueueOperation({ type:'pay-payable', localId, args:{ p_payable_id:payableId, p_op_ref:opRef, p_payment_method:method, p_at:at } });
+  await saveState({ cashEntries:[entry], payables:[payable], meta:false });
+  await safeSync();
   if (navigator.onLine) await renderPurchasing();
+  refreshReportsIfVisible();
+}
+
+// ---- รายงาน: โหลดเมื่อเปิดหน้า ใช้ RPC สรุปยอดรายวัน (1 คำขอ) + ประวัติบิลล่าสุด (1 คำขอ) ----
+const HISTORY_PAGE = 50;
+const HISTORY_SELECT = 'id,bill_number,total,subtotal,discount_amount,payment_method,created_at,status,customer_id,bill_items(id,product_id,variant_id,fraction_id,item_name,quantity,unit_price,returned_quantity)';
+let historyCursor = null, historyHasMore = false, reportRequest = 0;
+
+const reportRange = () => ({ from: todayKey(new Date(Date.now() - 13 * 86400000)), to: todayKey() });
+const zeroDay = date => ({ date, bills:0, sales:0, cash_sales:0, transfer_sales:0, credit_sales:0, returns:0, cash_returns:0, transfer_returns:0, cash_in:0, cash_out:0 });
+
+function refreshReportsIfVisible() {
+  if (activePage === 'reports') renderReports().catch(error => console.warn('[SMART-POS] report refresh:', error.message || error));
+}
+
+function renderHistory() {
+  const history = state.salesHistory;
+  $('sales-history').innerHTML = history.length ? history.map(bill => `<tr><td>${esc(bill.bill_number)}<div class="muted">${new Date(bill.created_at).toLocaleString('th-TH')}</div></td><td>${money(bill.total)}</td><td>${esc(bill.payment_method)}</td><td>${esc(bill.status)}</td><td><button class="btn small" data-return-bill="${esc(bill.id)}" ${bill.status === 'REFUNDED' || !(bill.bill_items || []).some(item => item.id && Number(item.returned_quantity || 0) < Number(item.quantity || 0)) ? 'disabled' : ''}>คืนสินค้า</button></td></tr>`).join('') : '<tr><td colspan="5" class="empty">ยังไม่มีประวัติบิลที่บันทึกในเครื่องนี้</td></tr>';
+  $('history-more').classList.toggle('hidden', !historyHasMore || !navigator.onLine);
+}
+
+async function applyFirstHistoryPage(rows) {
+  const pendingReturnIds = new Set((await queueList()).filter(op => op.type === 'return').map(op => op.args.p_bill_id));
+  const localById = new Map(state.salesHistory.map(row => [row.id, row]));
+  state.salesHistory = rows.map(remote => {
+    const local = localById.get(remote.id);
+    return pendingReturnIds.has(remote.id) && local ? { ...remote, bill_items:local.bill_items } : remote;
+  });
+  historyCursor = rows.length ? rows[rows.length - 1].created_at : null;
+  historyHasMore = rows.length === HISTORY_PAGE;
+  await saveState({ salesHistory:true, meta:false });
+}
+
+async function loadMoreHistory() {
+  if (!historyCursor || !navigator.onLine) return;
+  const client = await getSupabase();
+  const { data, error } = await client.from('bills').select(HISTORY_SELECT).order('created_at', { ascending:false }).lt('created_at', historyCursor).limit(HISTORY_PAGE);
+  if (error) throw error;
+  const known = new Set(state.salesHistory.map(row => row.id));
+  const fresh = (data || []).filter(row => !known.has(row.id));
+  state.salesHistory.push(...fresh);
+  historyCursor = data?.length ? data[data.length - 1].created_at : historyCursor;
+  historyHasMore = (data || []).length === HISTORY_PAGE;
+  await saveState({ salesHistory:fresh, meta:false });
+  renderHistory();
 }
 
 async function renderReports() {
-  const localBills = state.bills.filter(b => b.shiftId === state.currentShift?.shift_id && b.syncStatus === 'pending');
-  let serverBills = [];
-  let historyBills = [];
-  let cashRows = [];
-  let shiftRows = [];
-  let returnRows = [];
-  let salesLoaded = false, historyLoaded = false, cashLoaded = false, shiftsLoaded = false, returnsLoaded = false;
-  if (navigator.onLine && state.currentShift?.shift_id) {
+  const requestId = ++reportRequest;
+  const { from, to } = reportRange();
+  const pendingBills = state.bills.filter(b => b.syncStatus === 'pending');
+  const pendingCash = state.cashEntries.filter(e => e.syncStatus === 'pending');
+  // รายการที่ยังค้างในเครื่อง: ส่งรหัสอ้างอิงไปให้เซิร์ฟเวอร์บอกว่ารายการไหนขึ้นไปแล้ว จะได้ไม่นับซ้ำ
+  const refs = [...pendingBills.map(b => b.billNumber), ...state.pendingReturns.map(r => r.returnRef), ...pendingCash.map(e => e.operationRef)].filter(Boolean);
+  let days = state.reportCache?.days || [];
+  let fetchedAt = state.reportCache?.fetchedAt || null;
+  let knownRefs = new Set();
+  let fresh = false;
+  if (navigator.onLine) {
     try {
       const client = await getSupabase();
-      const [billResult, historyResult, cashResult, shiftResult, returnResult] = await Promise.all([
-        client.from('bills').select('id,bill_number,total,payment_method').eq('shift_id', state.currentShift.shift_id),
-        client.from('bills').select('id,bill_number,total,subtotal,discount_amount,payment_method,created_at,status,customer_id,shift_id,bill_items(id,product_id,variant_id,fraction_id,item_name,quantity,unit_price,returned_quantity)').order('created_at',{ascending:false}).limit(100),
-        client.from('cash_ledger').select('income,expense,operation_ref').eq('shift_id', state.currentShift.shift_id),
-        client.from('shifts').select('id,business_date,status,opening_cash,closing_cash,opened_at,closed_at,close_note').order('business_date',{ascending:false}).limit(30),
-        client.from('returns').select('total,bill_id,bill:bills(payment_method)').eq('shift_id', state.currentShift.shift_id)
+      const [summary, history] = await Promise.all([
+        client.rpc('report_summary', { p_from:from, p_to:to, p_check_refs:refs }),
+        client.from('bills').select(HISTORY_SELECT).order('created_at', { ascending:false }).limit(HISTORY_PAGE)
       ]);
-      if (!billResult.error) { serverBills = billResult.data || []; state.dailySalesCache = serverBills; state.dailySalesCacheShiftId = state.currentShift.shift_id; salesLoaded = true; }
-      if (!historyResult.error) { historyBills = historyResult.data || []; historyLoaded = true; }
-      if (!cashResult.error) { cashRows = cashResult.data || []; state.cashLedgerCache = cashRows; state.cashLedgerCacheShiftId = state.currentShift.shift_id; cashLoaded = true; }
-      if (!shiftResult.error) { shiftRows = shiftResult.data || []; state.shiftHistory = shiftRows; shiftsLoaded = true; }
-      if (!returnResult.error) { returnRows = returnResult.data || []; state.dailyReturnsCache = returnRows; state.dailyReturnsCacheShiftId = state.currentShift.shift_id; returnsLoaded = true; }
-    } catch (error) { console.warn('[SMART-POS] report uses local cache:', error.message || error); }
+      if (summary.error) throw summary.error;
+      days = summary.data?.days || [];
+      knownRefs = new Set(summary.data?.known_refs || []);
+      fetchedAt = Date.now(); fresh = true;
+      state.reportCache = { from, to, days, fetchedAt };
+      if (history.error) console.warn('[SMART-POS] bill history unavailable:', history.error.message || history.error);
+      else await applyFirstHistoryPage(history.data || []);
+      await saveState();
+    } catch (error) { console.warn('[SMART-POS] report uses saved data:', error.message || error); }
   }
-  if (!salesLoaded && state.dailySalesCacheShiftId === state.currentShift?.shift_id) serverBills = state.dailySalesCache || [];
-  if (!cashLoaded && state.cashLedgerCacheShiftId === state.currentShift?.shift_id) cashRows = state.cashLedgerCache || [];
-  if (!shiftsLoaded) shiftRows = state.shiftHistory || [];
-  if (!returnsLoaded && state.dailyReturnsCacheShiftId === state.currentShift?.shift_id) returnRows = state.dailyReturnsCache || [];
-  const serverNumbers = new Set(serverBills.map(b => b.bill_number));
-  const totals = [...serverBills.map(b => ({ total:Number(b.total || 0), method:b.payment_method })), ...localBills.filter(b => !serverNumbers.has(b.billNumber)).map(b => ({ total:Number(b.total || 0), method:b.method }))];
-  const pendingReturnRows = state.pendingReturns.filter(row => row.shiftId === state.currentShift?.shift_id);
-  const returnedTotal = returnRows.reduce((sum,row) => sum + Number(row.total || 0), 0) + pendingReturnRows.reduce((sum,row) => sum + Number(row.total || 0), 0);
-  const cashReturns = returnRows.filter(row => row.bill?.payment_method === 'CASH').reduce((sum,row) => sum + Number(row.total || 0), 0) + pendingReturnRows.filter(row => row.method === 'CASH').reduce((sum,row) => sum + Number(row.total || 0), 0);
-  const transferReturns = returnRows.filter(row => row.bill?.payment_method === 'TRANSFER').reduce((sum,row) => sum + Number(row.total || 0), 0) + pendingReturnRows.filter(row => row.method === 'TRANSFER').reduce((sum,row) => sum + Number(row.total || 0), 0);
-  const cash = totals.filter(b => b.method === 'CASH').reduce((n,b) => n + b.total, 0) - cashReturns;
-  const transfer = totals.filter(b => b.method === 'TRANSFER').reduce((n,b) => n + b.total, 0) - transferReturns;
-  $('report-sales').textContent = money(totals.reduce((n,b) => n + b.total, 0) - returnedTotal);
-  $('report-bills').textContent = String(totals.length);
-  $('report-cash').textContent = money(cash);
-  $('report-transfer').textContent = money(transfer);
-  $('register-state').textContent = state.currentShift?.status || 'ยังไม่เปิดทะเบียน';
-  $('opening-cash').textContent = money(state.currentShift?.opening_cash || 0);
-  const serverOpRefs = new Set(cashRows.map(row => row.operation_ref).filter(Boolean));
-  const pendingCash = state.cashEntries.filter(row => row.shiftId === state.currentShift?.shift_id && row.syncStatus === 'pending' && !serverOpRefs.has(row.operationRef));
-  const expected = Number(state.currentShift?.opening_cash || 0) + cashRows.reduce((sum,row) => sum + Number(row.income || 0) - Number(row.expense || 0), 0) + pendingCash.reduce((sum,row) => sum + Number(row.income || 0) - Number(row.expense || 0), 0);
-  $('expected-cash').textContent = money(expected);
-  if (navigator.onLine && historyLoaded) {
-    const pendingOps = await queueList();
-    const pendingReturnIds = new Set(pendingOps.filter(op => op.type === 'return').map(op => op.args.p_bill_id));
-    const localHistory = new Map(state.salesHistory.map(row => [row.id,row]));
-    const remoteHistory = historyBills.map(remote => {
-      const local = localHistory.get(remote.id);
-      return pendingReturnIds.has(remote.id) && local ? { ...remote, bill_items:local.bill_items } : remote;
-    });
-    const remoteIds = new Set(remoteHistory.map(row => row.id));
-    for (const localBill of state.bills) if (localBill.serverId && !remoteIds.has(localBill.serverId)) remoteHistory.push({
-      id:localBill.serverId, bill_number:localBill.billNumber, total:localBill.total, subtotal:localBill.subtotal,
-      discount_amount:localBill.discountAmount, payment_method:localBill.method, created_at:localBill.createdAt,
-      status:localBill.status || 'COMPLETED', customer_id:localBill.customerId, shift_id:localBill.shiftId,
-      bill_items:localBill.items.map(item => ({ id:item.serverItemId, product_id:item.product_id, variant_id:item.variant_id, fraction_id:item.fraction_id, item_name:item.item_name, quantity:item.quantity, unit_price:item.unit_price, returned_quantity:item.returnedQuantity || 0 }))
-    });
-    state.salesHistory = remoteHistory;
-    await saveState();
+  if (requestId !== reportRequest) return;
+
+  const byDate = new Map(days.map(d => [d.date, { ...zeroDay(d.date), ...d }]));
+  if (!byDate.has(to)) byDate.set(to, zeroDay(to));
+  const bump = (date, patch) => {
+    const row = byDate.get(date);
+    if (row) for (const [key, value] of Object.entries(patch)) row[key] = Number(row[key] || 0) + Number(value || 0);
+  };
+  for (const bill of pendingBills) if (!knownRefs.has(bill.billNumber)) {
+    const total = Number(bill.total || 0);
+    bump(todayKey(new Date(bill.createdAt)), { bills:1, sales:total, cash_sales:bill.method === 'CASH' ? total : 0, transfer_sales:bill.method === 'TRANSFER' ? total : 0, credit_sales:bill.method === 'CREDIT' ? total : 0, cash_in:bill.method === 'CASH' ? total : 0 });
   }
-  const history = state.salesHistory;
-  $('sales-history').innerHTML = history.length ? history.map(bill => `<tr><td>${esc(bill.bill_number)}<div class="muted">${new Date(bill.created_at).toLocaleString('th-TH')}</div></td><td>${money(bill.total)}</td><td>${esc(bill.payment_method)}</td><td>${esc(bill.status)}</td><td><button class="btn small" data-return-bill="${esc(bill.id)}" ${bill.status === 'REFUNDED' || !(bill.bill_items || []).some(item => item.id && Number(item.returned_quantity || 0) < Number(item.quantity || 0)) ? 'disabled' : ''}>คืนสินค้า</button></td></tr>`).join('') : '<tr><td colspan="5" class="empty">ยังไม่มีประวัติบิลที่บันทึกในเครื่องนี้</td></tr>';
-  $('sales-history').querySelectorAll('[data-return-bill]').forEach(button => button.addEventListener('click', () => returnBill(button.dataset.returnBill)));
-  $('shift-history').innerHTML = shiftRows.map(shift => `<tr><td>${esc(shift.business_date)}</td><td>${esc(shift.status === 'CLOSED' ? (shift.close_note === 'AUTO_CLOSED_AT_NEXT_DAY' ? 'ปิดอัตโนมัติ' : 'ปิดร้าน') : 'เปิดอยู่')}</td><td>${money(shift.opening_cash)}</td><td>${shift.closing_cash == null ? '-' : money(shift.closing_cash)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">ยังไม่มีประวัติทะเบียนเงินสด</td></tr>';
+  for (const ret of state.pendingReturns) if (!knownRefs.has(ret.returnRef)) {
+    const total = Number(ret.total || 0);
+    bump(ret.createdAt ? todayKey(new Date(ret.createdAt)) : to, { returns:total, cash_returns:ret.method === 'CASH' ? total : 0, transfer_returns:ret.method === 'TRANSFER' ? total : 0, cash_out:ret.method === 'CASH' ? total : 0 });
+  }
+  for (const entry of pendingCash) if (!knownRefs.has(entry.operationRef)) {
+    bump(entry.createdAt ? todayKey(new Date(entry.createdAt)) : to, { cash_in:Number(entry.income || 0), cash_out:Number(entry.expense || 0) });
+  }
+
+  const today = byDate.get(to);
+  $('report-sales').textContent = money(today.sales - today.returns);
+  $('report-bills').textContent = String(today.bills);
+  $('report-cash').textContent = money(today.cash_sales - today.cash_returns);
+  $('report-transfer').textContent = money(today.transfer_sales - today.transfer_returns);
+  $('cash-in').textContent = money(today.cash_in);
+  $('cash-out').textContent = money(today.cash_out);
+  $('cash-net').textContent = money(today.cash_in - today.cash_out);
+  $('report-source').textContent = fresh ? 'ข้อมูลล่าสุดจากเซิร์ฟเวอร์' : fetchedAt ? `ข้อมูลที่บันทึกไว้ ${new Date(fetchedAt).toLocaleString('th-TH')}` : 'ต้องออนไลน์เพื่อดูรายงาน';
+  $('daily-summary').innerHTML = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date)).map(d => `<tr><td>${esc(d.date)}</td><td>${d.bills}</td><td>${money(d.sales - d.returns)}</td><td>${money(d.cash_in - d.cash_out)}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">ยังไม่มีข้อมูล</td></tr>';
+  renderHistory();
 }
 
 function renderSettings() {
@@ -351,9 +446,12 @@ function renderSettings() {
     if (!confirm('ลบหมวดหมู่นี้? สินค้าจะไม่ถูกลบ')) return;
     const id = button.dataset.delCat;
     state.categories = state.categories.filter(c => c.id !== id).map(c => c.parentId === id ? {...c,parentId:null,dirty:true} : c);
-    state.products.forEach(p => { if ((p.categoryIds || []).includes(id)) { p.categoryIds = p.categoryIds.filter(x => x !== id); p.dirty = true; } });
+    const touchedProducts = [];
+    state.products.forEach(p => { if ((p.categoryIds || []).includes(id)) { p.categoryIds = p.categoryIds.filter(x => x !== id); p.dirty = true; touchedProducts.push(p); } });
+    if (activeCategory === id) activeCategory = null;
     await enqueueOperation({ type:'delete-entity', args:{ p_kind:'category', p_id:id, p_note:'ลบหมวดหมู่จากหน้าตั้งค่า' } });
-    await saveState(); renderSettings(); renderCategories(); renderSaleProducts(); await safeSync();
+    bumpDataVersion();
+    await saveState({ categories:true, products:touchedProducts, meta:false }); renderSettings(); renderCategories(); renderSaleProducts(); await safeSync();
   }));
   $('device-info').textContent = `รหัสอุปกรณ์: ${getDeviceId()} · SMART-POS ${APP_VERSION}`;
 }
@@ -426,7 +524,8 @@ function editProduct(id) {
         const newCost = Number(form.get('newVariantCost') || variant.costPrice || 0);
         product.variants.push({ id:newId(), name:newVariantName, barcode:String(form.get('newVariantBarcode') || '').trim(), sku:'', price:roundMoney(price), costPrice:newCost, openingCostPrice:newCost, stock:0, openingStock:0, stockSeeded:false, active:true, fractions:[] });
       }
-      await saveState(); renderProducts(); renderSaleProducts(); await safeSync();
+      bumpDataVersion();
+      await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
     });
 }
 
@@ -438,7 +537,7 @@ function addProductDialog() {
     <div class="form-grid"><label class="stack">ราคาขาย<input class="field" name="price" type="number" min="0" step="0.01" placeholder="เว้นว่างเพื่อใช้ราคาทุน"></label><label class="stack">ราคาทุน<input class="field" name="cost" type="number" min="0" step="0.0001" value="0"></label><label class="stack">สต็อกเริ่มต้น<input class="field" name="stock" type="number" min="0" step="0.0001" value="0"></label><label class="stack">หน่วย / รุ่น<input class="field" name="variant" value="ปกติ"></label></div>
     <div class="stack"><b>หมวดหมู่ (เลือกได้หลายหมวด)</b><div class="form-grid">${state.categories.map(c => `<label class="row"><input type="checkbox" name="categories" value="${esc(c.id)}"> <span>${c.parentId ? '↳ ' : ''}${esc(c.name)}</span></label>`).join('')}</div></div>`, async form => {
       const product = addProduct({ name:form.get('name'), code:form.get('code'), price:form.get('price'), costPrice:form.get('cost'), stock:form.get('stock'), variantName:form.get('variant'), categoryIds:form.getAll('categories'), barcode:form.get('barcode') });
-      await saveState(); renderProducts(); renderSaleProducts(); await safeSync();
+      await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
     });
 }
 
@@ -448,8 +547,8 @@ function addCustomerDialog() {
     <label class="stack">เบอร์โทรศัพท์<input class="field" name="phone"></label>
     <label class="stack">ที่อยู่<textarea class="field" name="address" rows="2"></textarea></label>
     <label class="stack">วงเงินเครดิต<input class="field" name="limit" type="number" min="0" step="0.01" value="50000"></label>`, async form => {
-      addCustomer({ name:form.get('name'), phone:form.get('phone'), address:form.get('address'), creditLimit:form.get('limit') });
-      await saveState(); renderCustomers(); await safeSync();
+      const customer = addCustomer({ name:form.get('name'), phone:form.get('phone'), address:form.get('address'), creditLimit:form.get('limit') });
+      await saveState({ customers:[customer], meta:false }); updateCustomerSelect(); renderCustomers(); await safeSync();
     });
 }
 
@@ -470,7 +569,7 @@ async function openSyncFailureManager() {
   const list = $('sync-fail-list');
   for (const operation of operations) {
     const row = document.createElement('div'); row.className = 'card stack';
-    const title = operation.type === 'sale' ? `บิล ${operation.billNumber}` : operation.type === 'return' ? `คืนสินค้าบิล ${operation.args.p_bill_id}` : ['cash-entry','customer-payment'].includes(operation.type) ? 'รายการเงินสด / รับชำระหนี้' : operation.type === 'open-register' ? 'เปิดทะเบียนเงินสด' : 'รายการข้อมูล';
+    const title = operation.type === 'sale' ? `บิล ${operation.billNumber}` : operation.type === 'return' ? `คืนสินค้าบิล ${operation.args.p_bill_id}` : ['cash-entry','customer-payment'].includes(operation.type) ? 'รายการเงินสด / รับชำระหนี้' : 'รายการข้อมูล';
     row.innerHTML = `<b>${esc(title)}</b><div class="notice error">${esc(operation.lastError || 'ไม่ทราบสาเหตุ')}</div><div class="row"><button class="btn primary grow" data-retry="${esc(operation.id)}">ลองซิงก์ใหม่</button>${['sale','cash-entry','customer-payment','return'].includes(operation.type) ? `<button class="btn danger" data-discard="${esc(operation.id)}">ยกเลิก</button>` : ''}</div>`;
     list.appendChild(row);
   }
@@ -482,60 +581,94 @@ async function openSyncFailureManager() {
   list.querySelectorAll('[data-discard]').forEach(button => button.onclick = async () => {
     const operation = operations.find(item => item.id === button.dataset.discard);
     if (!operation || !confirm('ยกเลิกรายการนี้หรือไม่? รายการจะไม่ถูกส่งไป Supabase')) return;
+    const changes = { products:new Map(), customers:new Map(), salesHistory:new Map(), del:{ bills:[], cashEntries:[] } };
+    const stockOf = (variantId) => {
+      const product = state.products.find(p => p.variants.some(v => v.id === variantId));
+      return { product, variant:product?.variants.find(v => v.id === variantId) };
+    };
     if (operation.type === 'sale') {
       const bill = state.bills.find(row => row.billNumber === operation.billNumber);
       if (bill) {
         for (const item of bill.items) {
-          const variant = state.products.find(p => p.id === item.product_id)?.variants.find(v => v.id === item.variant_id);
+          const { product, variant } = stockOf(item.variant_id);
           const fraction = variant?.fractions?.find(f => f.id === item.fraction_id);
-          if (variant) variant.stock = Number(variant.stock || 0) + (item.fraction_id ? Number(item.quantity) / Number(fraction?.ratio || 1) : Number(item.quantity));
+          if (variant) { variant.stock = Number(variant.stock || 0) + (item.fraction_id ? Number(item.quantity) / Number(fraction?.ratio || 1) : Number(item.quantity)); changes.products.set(product.id, product); }
         }
         if (bill.method === 'CREDIT' && bill.customerId) {
           const customer = state.customers.find(c => c.id === bill.customerId);
-          if (customer) customer.debt = roundMoney(Math.max(0, Number(customer.debt || 0) - bill.total));
+          if (customer) { customer.debt = roundMoney(Math.max(0, Number(customer.debt || 0) - bill.total)); changes.customers.set(customer.id, customer); }
         }
         state.bills = state.bills.filter(row => row !== bill);
+        changes.del.bills.push(bill.id);
       }
     } else if (operation.type === 'cash-entry') {
       state.cashEntries = state.cashEntries.filter(row => row.id !== operation.localId);
+      changes.del.cashEntries.push(operation.localId);
     } else if (operation.type === 'customer-payment') {
       const customer = state.customers.find(row => row.id === operation.args.p_customer_id);
-      if (customer) { customer.debt = roundMoney(Number(customer.debt || 0) + Number(operation.args.p_amount || 0)); customer.dirty = true; }
+      if (customer) { customer.debt = roundMoney(Number(customer.debt || 0) + Number(operation.args.p_amount || 0)); customer.dirty = true; changes.customers.set(customer.id, customer); }
       state.cashEntries = state.cashEntries.filter(row => row.id !== operation.localId);
-    }
-    else if (operation.type === 'return') {
+      changes.del.cashEntries.push(operation.localId);
+    } else if (operation.type === 'return') {
       state.pendingReturns = state.pendingReturns.filter(row => row.returnRef !== operation.args.p_return_ref);
       const bill = state.salesHistory.find(row => row.id === operation.args.p_bill_id);
       for (const item of operation.args.p_items || []) {
         const billItem = bill?.bill_items?.find(row => row.id === item.bill_item_id);
         if (billItem) billItem.returned_quantity = Math.max(0, Number(billItem.returned_quantity || 0) - Number(item.quantity || 0));
-        const product = state.products.find(p => p.variants.some(v => v.id === item.variant_id));
-        const variant = product?.variants.find(v => v.id === item.variant_id);
+        const { product, variant } = stockOf(item.variant_id);
         const fraction = variant?.fractions?.find(f => f.id === item.fraction_id);
-        if (variant) variant.stock = Number(variant.stock || 0) - (item.fraction_id ? Number(item.quantity) / Number(fraction?.ratio || 1) : Number(item.quantity));
+        if (variant) { variant.stock = Number(variant.stock || 0) - (item.fraction_id ? Number(item.quantity) / Number(fraction?.ratio || 1) : Number(item.quantity)); changes.products.set(product.id, product); }
       }
-      if (bill && bill.bill_items.every(item => Number(item.returned_quantity || 0) >= Number(item.quantity))) bill.status = 'COMPLETED';
+      if (bill) {
+        if (bill.bill_items.every(item => Number(item.returned_quantity || 0) >= Number(item.quantity))) bill.status = 'COMPLETED';
+        changes.salesHistory.set(bill.id, bill);
+      }
     }
-    await removeQueuedOperation(operation.id); await saveState(); renderSaleProducts(); renderProducts(); renderCustomers(); renderReports();
+    await removeQueuedOperation(operation.id);
+    await saveState({ products:[...changes.products.values()], customers:[...changes.customers.values()], salesHistory:[...changes.salesHistory.values()], del:changes.del });
+    renderSaleProducts(); renderProducts(); renderCustomers(); refreshReportsIfVisible();
     await openSyncFailureManager();
   });
 }
 
+// ส่งรายการที่ค้างขึ้นเซิร์ฟเวอร์ (ไม่ดึงข้อมูลหลักซ้ำ: สต็อก/หนี้/ต้นทุนในเครื่องคำนวณไว้แล้วตอนบันทึก)
 async function safeSync() {
   try {
     if (!navigator.onLine) return;
-    await pullMasterData();
     const result = await flushSync();
     setNetworkState();
     const status = await syncStatus();
     if (status.failed) $('sync-now').textContent = `ผิดพลาด ${status.failed}`;
     else if (result.pending) $('sync-now').textContent = `ค้าง ${result.pending}`;
     else $('sync-now').textContent = 'ซิงก์แล้ว';
-    if (result.sent > 0) { renderSaleProducts(); renderProducts(); renderCustomers(); if (activePage === 'purchasing') await renderPurchasing(); if (activePage === 'reports') await renderReports(); }
+    if (result.sent > 0) { if (activePage === 'purchasing') await renderPurchasing(); refreshReportsIfVisible(); }
   } catch (error) {
     $('sync-now').textContent = 'ซิงก์ไม่สำเร็จ';
     $('sync-now').title = String(error.message || error);
     console.warn('[SMART-POS] sync deferred:', error.message || error);
+  }
+}
+
+// ดึงเฉพาะข้อมูลที่เปลี่ยนจากเครื่องอื่น (ครั้งแรกบนเครื่องใหม่จะดึงทั้งหมด) เรียกถี่ ๆ ได้เพราะมีตัวหน่วงเวลา
+let lastRefreshAt = 0;
+async function refreshFromServer({ force = false, throttleMs = 60000 } = {}) {
+  if (!navigator.onLine) return false;
+  if (!force && Date.now() - lastRefreshAt < throttleMs) return false;
+  lastRefreshAt = Date.now();
+  try {
+    const result = await pullMasterData({ force });
+    if (result.changed) {
+      updateCustomerSelect(); renderCategories(); renderSaleProducts();
+      if (activePage === 'products') renderProducts();
+      if (activePage === 'customers') renderCustomers();
+    }
+    return true;
+  } catch (error) {
+    lastRefreshAt = 0;
+    $('sync-now').textContent = 'ซิงก์ไม่สำเร็จ';
+    $('sync-now').title = String(error.message || error);
+    console.warn('[SMART-POS] refresh deferred:', error.message || error);
+    return false;
   }
 }
 
@@ -581,8 +714,10 @@ async function importProductsCsv(file) {
     product.variants.push({ id:newId(), name:idx.variant < 0 ? 'ปกติ' : String(row[idx.variant] || 'ปกติ').trim(), barcode:idx.barcode < 0 ? '' : String(row[idx.barcode] || '').trim(), sku:'', price:roundMoney(price), costPrice:cost, openingCostPrice:cost, stock, openingStock:stock, stockSeeded:false, active:true, fractions:[] });
   }
   if (!grouped.size) throw new Error('ไม่พบแถวสินค้าที่ถูกต้องในไฟล์');
-  state.products.unshift(...grouped.values());
-  await saveState(); renderProducts(); renderSaleProducts();
+  const imported = [...grouped.values()];
+  state.products.unshift(...imported);
+  bumpDataVersion();
+  await saveState({ products:imported, meta:false }); renderProducts(); renderSaleProducts();
   await safeSync();
   alert(`นำเข้าสินค้าจาก CSV แล้ว ${grouped.size} รายการสินค้า`);
 }
@@ -607,10 +742,14 @@ async function restoreBackup(file) {
   state.products = (state.products || []).map(p => ({ ...p, dirty:true, serverSynced:false, variants:(p.variants || []).map(v => ({ ...v, openingStock:Number(v.openingStock ?? v.stock ?? 0), openingCostPrice:Number(v.openingCostPrice ?? v.costPrice ?? 0), stockSeeded:false })) }));
   state.customers = (state.customers || []).map(c => ({ ...c, openingDebt:Number(c.openingDebt ?? c.debt ?? 0), dirty:true, serverSynced:false, debtSeeded:false }));
   state.suppliers = (state.suppliers || []).map(s => ({ ...s, dirty:true, serverSynced:false }));
+  for (const name of Object.keys(TABLES)) state[name] ||= [];
+  state.cart ||= []; state.heldBills ||= []; state.pendingReturns ||= [];
+  state.pullCursors = {}; state.reportCache = null;
+  bumpDataVersion();
   await queueClear();
   for (const operation of (backup.queue || [])) await queueAdd({ ...operation, id:undefined, status:'pending', tries:0, createdAt:Date.now() });
-  await saveState();
-  renderCategories(); renderSaleProducts(); renderProducts(); renderCustomers(); await renderReports(); renderSettings(); renderCart();
+  await saveState({ products:true, categories:true, customers:true, suppliers:true, bills:true, salesHistory:true, cashEntries:true, purchaseHistory:true, payables:true });
+  renderCategories(); renderSaleProducts(); renderProducts(); renderCustomers(); renderSettings(); renderCart(); refreshReportsIfVisible();
   await safeSync();
   alert('กู้คืนข้อมูลในเครื่องแล้ว ระบบจะซิงก์รายการที่รองรับขึ้น Supabase');
 }
@@ -644,48 +783,32 @@ async function openBarcodeScanner() {
   }
 }
 
-async function askOpeningCash() {
-  const raw = prompt('เริ่มต้นวันใหม่ กรุณาระบุเงินทอนเริ่มต้น (บาท)', '0');
-  if (raw === null) return null;
-  const amount = Number(raw);
-  if (!Number.isFinite(amount) || amount < 0) throw new Error('จำนวนเงินทอนไม่ถูกต้อง');
-  return amount;
-}
 
-async function refreshDailyRegister() {
-  if (state.currentShift?.business_date === todayKey() && !navigator.onLine) return state.currentShift;
-  const register = await ensureDailyRegister(askOpeningCash);
-  $('daily-status').textContent = register?.status === 'CLOSED' ? 'ปิดร้านแล้ว' : register ? 'เปิดขายแล้ว' : 'ยังไม่เปิดทะเบียน';
-  $('sale-submit').disabled = !register || register.status !== 'OPEN';
-  await renderReports();
-  return register;
-}
 
 async function startApp() {
   const client = await getSupabase();
   const session = await getSession();
   if (!session) { $('auth-screen').classList.remove('hidden'); $('app-shell').classList.add('hidden'); return; }
   let offlineMode = false;
+  const isNetworkError = message => /Failed to fetch|NetworkError|Network request failed|fetch failed|Load failed|timeout|ERR_INTERNET/i.test(message);
   if (navigator.onLine) {
     const schemaCheck = await client.rpc('pos_schema_version');
     if (schemaCheck.error) {
-      const message = String(schemaCheck.error.message || schemaCheck.error);
-      if (state.ownerId && /Failed to fetch|NetworkError|Network request failed|fetch failed|Load failed|timeout|ERR_INTERNET/i.test(message)) offlineMode = true;
+      if (state.ownerId && isNetworkError(String(schemaCheck.error.message || schemaCheck.error))) offlineMode = true;
       else throw schemaCheck.error;
-    } else if (Number(schemaCheck.data) !== 100) throw new Error(`เวอร์ชันฐานข้อมูลไม่ตรงกับ SMART-POS v1.0.0 (ได้รับ ${schemaCheck.data})`);
+    } else if (Number(schemaCheck.data) !== SCHEMA_VERSION) throw new Error(`เวอร์ชันฐานข้อมูลไม่ตรงกับ SMART-POS v${APP_VERSION} (ได้รับ ${schemaCheck.data} ต้องเป็น ${SCHEMA_VERSION}) กรุณารันไฟล์ PATCH ฐานข้อมูล`);
     if (!offlineMode) {
       const ownerCheck = await client.rpc('is_pos_owner');
-    if (ownerCheck.error) {
-      const message = String(ownerCheck.error.message || ownerCheck.error);
-      if (!state.ownerId || !/Failed to fetch|NetworkError|Network request failed|fetch failed|Load failed|timeout|ERR_INTERNET/i.test(message)) throw ownerCheck.error;
-      offlineMode = true;
-    } else if (!ownerCheck.data) {
-      const name = prompt('ตั้งค่าครั้งแรก: ชื่อเจ้าของร้าน');
-      if (!name) throw new Error('ยังไม่ได้ตั้งค่าบัญชีเจ้าของร้าน');
-      const pin = prompt('กำหนด PIN เจ้าของร้านอย่างน้อย 6 หลัก');
-      if (!pin || pin.length < 6) throw new Error('PIN ต้องมีอย่างน้อย 6 หลัก');
-      await bootstrapOwner(name, pin);
-    }
+      if (ownerCheck.error) {
+        if (!state.ownerId || !isNetworkError(String(ownerCheck.error.message || ownerCheck.error))) throw ownerCheck.error;
+        offlineMode = true;
+      } else if (!ownerCheck.data) {
+        const name = prompt('ตั้งค่าครั้งแรก: ชื่อเจ้าของร้าน');
+        if (!name) throw new Error('ยังไม่ได้ตั้งค่าบัญชีเจ้าของร้าน');
+        const pin = prompt('กำหนด PIN เจ้าของร้านอย่างน้อย 6 หลัก');
+        if (!pin || pin.length < 6) throw new Error('PIN ต้องมีอย่างน้อย 6 หลัก');
+        await bootstrapOwner(name, pin);
+      }
       if (!offlineMode) {
         const owner = await client.from('app_users').select('id,name').eq('auth_user_id', session.user.id).single();
         if (owner.error) throw owner.error;
@@ -693,7 +816,6 @@ async function startApp() {
         state.ownerId = ownerId;
         state.ownerName = owner.data.name || '';
         await saveState();
-        $('store-label').textContent = state.storeName || state.ownerName || 'ระบบขายสินค้า';
       }
     }
     if (offlineMode) ownerId = state.ownerId;
@@ -704,22 +826,15 @@ async function startApp() {
   }
   $('auth-screen').classList.add('hidden'); $('app-shell').classList.remove('hidden');
   $('store-label').textContent = state.storeName || state.ownerName || 'ระบบขายสินค้า';
-  try {
-    if (!offlineMode) await pullMasterData();
-  } catch (error) {
-    console.warn('[SMART-POS] use local catalog:', error.message || error);
+  // แสดงข้อมูลในเครื่องทันที แล้วค่อยดึงส่วนที่เปลี่ยนจากเซิร์ฟเวอร์ (ไม่ต้องรอ)
+  updateCustomerSelect(); renderCategories(); renderSaleProducts(); renderCart(); renderSettings();
+  if (!offlineMode) {
+    if (!state.products.length) $('sale-note').textContent = 'กำลังโหลดสินค้าครั้งแรก...';
+    await refreshFromServer({ throttleMs: 0 });
+    $('sale-note').textContent = '';
   }
-  const register = await refreshDailyRegister();
-  if (register?.status === 'CLOSED') {
-    $('daily-status').textContent = 'ปิดร้านแล้ว';
-    $('sale-submit').disabled = true;
-  } else {
-    $('daily-status').textContent = register ? 'เปิดขายแล้ว' : 'ออฟไลน์';
-    $('sale-submit').disabled = !register;
-  }
-  updateCustomerSelect(); renderCategories(); renderSaleProducts(); renderCart(); renderProducts(); renderCustomers(); renderReports(); renderSettings();
-  await saveState();
   await safeSync();
+  pruneSyncedBills().catch(error => console.warn('[SMART-POS] prune:', error.message || error));
 }
 
 async function holdCurrentBill() {
@@ -753,7 +868,6 @@ function printReceipt(bill, received = 0) {
 }
 
 async function submitSale() {
-  await refreshDailyRegister();
   if (!state.cart.length) return alert('กรุณาเลือกสินค้าก่อน');
   if (state.settings.preventNegativeStock) {
     for (const line of state.cart) {
@@ -762,7 +876,6 @@ async function submitSale() {
       if (variant && Number(variant.stock || 0) < required) return alert(`สต็อกไม่เพียงพอ: ${line.name} (คงเหลือ ${variant.stock})`);
     }
   }
-  if (!state.currentShift?.shift_id || state.currentShift.status !== 'OPEN') return alert('ทะเบียนเงินสดวันนี้ยังไม่เปิด หรือปิดร้านไปแล้ว');
   const method = $('pay-method').value;
   const customerId = $('sale-customer').value || null;
   if (method === 'CREDIT' && !customerId) return alert('การขายเชื่อต้องเลือกลูกค้า');
@@ -772,9 +885,11 @@ async function submitSale() {
   if (method === 'CASH' && Number($('cash-received').value || 0) < totals.total) return alert('จำนวนเงินที่รับมายังไม่ครบ');
   const receivedAmount = Number($('cash-received').value || 0);
   const billNumber = `S-${todayKey().replaceAll('-','')}-${getDeviceId().slice(0,8)}-${Date.now().toString(36)}`;
-  const { bill, rpcArgs } = applyLocalSale({ billNumber, method, customerId, discount, shiftId:state.currentShift.shift_id, userId:ownerId });
+  const { bill, rpcArgs, products, customers } = applyLocalSale({ billNumber, method, customerId, discount, userId:ownerId });
   await enqueueOperation({ type:'sale', billNumber, args:rpcArgs });
-  await saveState(); renderCart(); renderSaleProducts(); renderProducts(); renderCustomers(); renderReports(); showCart(false);
+  await saveState({ bills:[bill], products, customers });
+  renderCart(); renderSaleProducts(); showCart(false);
+  if (method === 'CREDIT') updateCustomerSelect();
   $('sale-note').textContent = 'บันทึกในเครื่องแล้ว กำลังส่งข้อมูลขึ้นเซิร์ฟเวอร์';
   await safeSync();
   const status = await syncStatus();
@@ -790,19 +905,18 @@ async function receiveCustomerPayment(customerId) {
   if (!(amount > 0) || amount > customer.debt) return alert('จำนวนเงินไม่ถูกต้อง');
   const method = (prompt('วิธีรับชำระ: CASH หรือ TRANSFER', 'CASH') || 'CASH').toUpperCase();
   if (!['CASH','TRANSFER'].includes(method)) return alert('วิธีรับชำระไม่ถูกต้อง');
-  if (method === 'CASH' && (!state.currentShift?.shift_id || state.currentShift.status !== 'OPEN')) return alert('ไม่มีทะเบียนเงินสดที่เปิดอยู่');
   const opRef = newId();
   const localId = newId();
-  const paymentShiftId = method === 'CASH' ? state.currentShift.shift_id : null;
-  const entry = { id:localId, operationRef:opRef, shiftId:paymentShiftId, type:'AR_PAYMENT', income:method === 'CASH' ? amount : 0, expense:0, description:`รับชำระหนี้ ${customer.name}`, createdAt:new Date().toISOString(), syncStatus:'pending' };
+  const at = new Date().toISOString();
+  const entry = { id:localId, operationRef:opRef, type:'AR_PAYMENT', income:method === 'CASH' ? amount : 0, expense:0, description:`รับชำระหนี้ ${customer.name}`, createdAt:at, syncStatus:'pending' };
   customer.debt = roundMoney(customer.debt - amount); customer.dirty = true;
   state.cashEntries.unshift(entry);
-  await enqueueOperation({ type:'customer-payment', localId, args:{ p_customer_id:customerId, p_amount:amount, p_shift_id:paymentShiftId, p_op_ref:opRef, p_payment_method:method, p_reference:`รับชำระหนี้ ${customer.name}` } });
-  await saveState(); renderCustomers(); renderReports(); await safeSync();
+  await enqueueOperation({ type:'customer-payment', localId, args:{ p_customer_id:customerId, p_amount:amount, p_op_ref:opRef, p_payment_method:method, p_reference:`รับชำระหนี้ ${customer.name}`, p_at:at } });
+  await saveState({ customers:[customer], cashEntries:[entry], meta:false });
+  renderCustomers(); updateCustomerSelect(); await safeSync();
 }
 
 async function returnBill(billId) {
-  if (!state.currentShift?.shift_id || state.currentShift.status !== 'OPEN') return alert('ต้องมีทะเบียนเงินสดวันนี้ที่เปิดอยู่ก่อนคืนสินค้า');
   const bill = state.salesHistory.find(row => row.id === billId);
   if (!bill) return;
   const items = (bill.bill_items || []).filter(item => item.id && Number(item.returned_quantity || 0) < Number(item.quantity || 0));
@@ -819,66 +933,49 @@ async function returnBill(billId) {
       if (quantity > 0) returnItems.push({ bill_item_id:item.id, variant_id:item.variant_id, fraction_id:item.fraction_id, quantity });
     }
     if (!returnItems.length) throw new Error('กรุณาระบุจำนวนสินค้าที่ต้องการคืน');
+    const at = new Date().toISOString();
     const returnRef = `R-${todayKey().replaceAll('-','')}-${getDeviceId().slice(0,8)}-${Date.now().toString(36)}`;
-    const args = { p_bill_id:bill.id, p_items:returnItems, p_full_return:false, p_return_ref:returnRef, p_shift_id:state.currentShift.shift_id };
+    const args = { p_bill_id:bill.id, p_items:returnItems, p_full_return:false, p_return_ref:returnRef, p_at:at };
     const grossReturn = returnItems.reduce((sum,item) => { const source = items.find(row => row.id === item.bill_item_id); return sum + Number(source.unit_price || 0) * item.quantity; }, 0);
     const netReturn = bill.subtotal > 0 ? Number((grossReturn * Number(bill.total || 0) / Number(bill.subtotal)).toFixed(2)) : grossReturn;
-    state.pendingReturns.push({ returnRef, billId:bill.id, shiftId:state.currentShift.shift_id, total:netReturn, method:bill.payment_method });
+    state.pendingReturns.push({ returnRef, billId:bill.id, total:netReturn, method:bill.payment_method, createdAt:at });
+    const touchedProducts = new Map();
     for (const item of returnItems) {
       const billItem = items.find(row => row.id === item.bill_item_id);
-      const product = state.products.find(p => p.id === item.product_id || p.variants.some(v => v.id === item.variant_id));
+      const product = state.products.find(p => p.variants.some(v => v.id === item.variant_id));
       const variant = product?.variants.find(v => v.id === item.variant_id);
       const fraction = variant?.fractions?.find(f => f.id === item.fraction_id);
-      if (variant) variant.stock = Number(variant.stock || 0) + (item.fraction_id ? item.quantity / Number(fraction?.ratio || 1) : item.quantity);
+      if (variant) { variant.stock = Number(variant.stock || 0) + (item.fraction_id ? item.quantity / Number(fraction?.ratio || 1) : item.quantity); touchedProducts.set(product.id, product); }
       billItem.returned_quantity = Number(billItem.returned_quantity || 0) + item.quantity;
     }
     if (items.every(item => Number(item.returned_quantity || 0) >= Number(item.quantity))) bill.status = 'REFUNDED';
     await enqueueOperation({ type:'return', args });
-    await saveState(); await renderReports(); renderSaleProducts(); renderProducts();
+    await saveState({ products:[...touchedProducts.values()], salesHistory:[bill] });
+    renderHistory(); renderSaleProducts();
     await safeSync();
-    if (navigator.onLine) { await pullMasterData(); await renderReports(); renderCustomers(); }
+    // บิลเชื่อ: เซิร์ฟเวอร์ลดหนี้ลูกค้าให้ ดึงเฉพาะลูกค้าที่เปลี่ยนมาอัปเดต
+    if (bill.payment_method === 'CREDIT') await refreshFromServer({ throttleMs:0 });
+    refreshReportsIfVisible();
     alert('บันทึกรายการคืนสินค้าแล้ว รายการจะซิงก์ไปยัง Supabase');
   });
 }
 
 async function addCashEntry() {
-  if (!state.currentShift?.shift_id || state.currentShift.status !== 'OPEN') return alert('ไม่มีทะเบียนเงินสดที่เปิดอยู่');
   modalForm('บันทึกรายรับ / รายจ่าย', `
     <label class="stack">ประเภทรายการ<select class="field" name="kind"><option value="INCOME">รายรับ</option><option value="EXPENSE">รายจ่าย</option></select></label>
     <label class="stack">จำนวนเงิน<input class="field" name="amount" type="number" min="0.01" step="0.01" required></label>
     <label class="stack">รายละเอียด<input class="field" name="description" maxlength="500" required></label>`, async form => {
       const kind = form.get('kind'), amount = roundMoney(form.get('amount')), description = String(form.get('description') || '').trim();
       if (!(amount > 0) || !description) throw new Error('กรุณาระบุจำนวนเงินและรายละเอียด');
-      const id = newId(), operationRef = newId();
-      const entry = { id, operationRef, shiftId:state.currentShift.shift_id, type:kind, income:kind === 'INCOME' ? amount : 0, expense:kind === 'EXPENSE' ? amount : 0, description, createdAt:new Date().toISOString(), syncStatus:'pending' };
+      const id = newId(), operationRef = newId(), at = new Date().toISOString();
+      const entry = { id, operationRef, type:kind, income:kind === 'INCOME' ? amount : 0, expense:kind === 'EXPENSE' ? amount : 0, description, createdAt:at, syncStatus:'pending' };
       state.cashEntries.unshift(entry);
-      await enqueueOperation({ type:'cash-entry', localId:id, args:{ p_shift_id:entry.shiftId, p_type:kind, p_income:entry.income, p_expense:entry.expense, p_description:description, p_op_ref:operationRef } });
-      await saveState(); await renderReports(); await safeSync();
+      await enqueueOperation({ type:'cash-entry', localId:id, args:{ p_type:kind, p_income:entry.income, p_expense:entry.expense, p_description:description, p_op_ref:operationRef, p_at:at } });
+      await saveState({ cashEntries:[entry], meta:false });
+      await safeSync(); refreshReportsIfVisible();
     });
 }
 
-async function closeBusinessDay() {
-  if (!state.currentShift?.shift_id || state.currentShift.status !== 'OPEN') return alert('ไม่มีทะเบียนเงินสดที่เปิดอยู่');
-  if (!navigator.onLine) return alert('การปิดร้านต้องเชื่อมต่ออินเทอร์เน็ต เพื่อรวมยอดจากทุกอุปกรณ์');
-  await safeSync();
-  const queued = await syncStatus();
-  if (queued.pending || queued.failed || queued.lastError) return alert(`ยังมีรายการรอซิงก์หรือซิงก์ไม่สำเร็จ กรุณาจัดการก่อนปิดร้าน\n${queued.lastError || ''}`);
-  const client = await getSupabase();
-  const { data:ledgerRows, error:ledgerError } = await client.from('cash_ledger').select('income,expense,operation_ref').eq('shift_id', state.currentShift.shift_id);
-  if (ledgerError) throw ledgerError;
-  const expected = Number(state.currentShift.opening_cash || 0) + (ledgerRows || []).reduce((sum,row) => sum + Number(row.income || 0) - Number(row.expense || 0), 0);
-  const raw = prompt(`ปิดร้าน\nเงินสดคาดหวัง ${money(expected)}\nกรอกยอดเงินสดที่นับได้จริง`, String(expected));
-  if (raw === null) return;
-  const actual = Number(raw);
-  if (!Number.isFinite(actual) || actual < 0) return alert('ยอดเงินสดไม่ถูกต้อง');
-  const { data, error } = await client.rpc('close_shift', { p_shift_id:state.currentShift.shift_id, p_actual_cash:actual, p_close_note:'ปิดร้านจาก SMART-POS v1.0.0' });
-  if (error) throw error;
-  state.currentShift = { ...state.currentShift, status:'CLOSED', closing_cash:actual, closed_at:new Date().toISOString(), expected_cash:data.expected_cash };
-  await saveState();
-  $('daily-status').textContent = 'ปิดร้านแล้ว'; $('sale-submit').disabled = true;
-  renderReports();
-  alert(`ปิดร้านเรียบร้อย\nเงินสดคาดหวัง ${money(data.expected_cash)}\nเงินสดจริง ${money(actual)}\nผลต่าง ${money(data.difference)}`);
-}
 
 async function init() {
   await loadLocalState();
@@ -894,8 +991,14 @@ async function init() {
   };
   $('sign-out').onclick = async () => { await signOut(); location.reload(); };
   document.querySelectorAll('.nav-btn').forEach(button => button.addEventListener('click', () => openPage(button.dataset.page)));
-  $('sale-search').addEventListener('input', renderSaleProducts);
-  $('product-filter').addEventListener('input', () => { productPage = 1; renderProducts(); });
+  $('sale-search').addEventListener('input', debounce(() => { salePage = 1; renderSaleProducts(); }, 200));
+  $('sale-products').addEventListener('click', handleSaleGridClick);
+  $('sale-categories').addEventListener('click', event => { const button = event.target.closest('[data-category]'); if (button) selectCategory(button.dataset.category); });
+  $('sale-page-prev').onclick = () => changeSalePage(-1);
+  $('sale-page-next').onclick = () => changeSalePage(1);
+  $('sales-history').addEventListener('click', event => { const button = event.target.closest('[data-return-bill]'); if (button && !button.disabled) returnBill(button.dataset.returnBill); });
+  $('history-more').onclick = () => loadMoreHistory().catch(error => alert(error.message || String(error)));
+  $('product-filter').addEventListener('input', debounce(() => { productPage = 1; renderProducts(); }, 250));
   $('product-page-size').addEventListener('change', () => { productPage = 1; renderProducts(); });
   $('product-page-prev').onclick = () => { productPage = Math.max(1,productPage-1); renderProducts(); };
   $('product-page-next').onclick = () => { productPage++; renderProducts(); };
@@ -915,7 +1018,7 @@ async function init() {
   $('supplier-add').onclick = addSupplierDialog;
   $('receive-goods').onclick = receiveGoodsDialog;
   $('category-add').onclick = async () => {
-    try { addCategory({ name:$('category-name').value, parentId:$('category-parent').value || null }); $('category-name').value=''; await saveState(); renderSettings(); renderCategories(); renderSaleProducts(); await safeSync(); }
+    try { const category = addCategory({ name:$('category-name').value, parentId:$('category-parent').value || null }); $('category-name').value=''; await saveState({ categories:[category], meta:false }); renderSettings(); renderCategories(); renderSaleProducts(); await safeSync(); }
     catch (error) { alert(error.message); }
   };
   $('backup-data').onclick = () => downloadBackup().catch(error => alert(error.message || String(error)));
@@ -923,9 +1026,9 @@ async function init() {
   $('restore-file').onchange = async event => { const file=event.target.files?.[0]; if (!file) return; try { await restoreBackup(file); } catch(error) { alert(error.message || String(error)); } event.target.value=''; };
   $('prevent-negative-stock').onchange = async () => { state.settings.preventNegativeStock = $('prevent-negative-stock').checked; await saveState(); };
   $('save-store').onclick = async () => { state.storeName=$('store-name').value.trim(); state.storeAddress=$('store-address').value.trim(); state.promptPayId=$('promptpay-id').value.trim(); await saveState(); $('store-label').textContent=state.storeName || 'ระบบขายสินค้า'; alert('บันทึกข้อมูลร้านแล้ว'); };
-  $('close-day').onclick = () => closeBusinessDay().catch(error => alert(error.message || String(error)));
   $('cash-entry-add').onclick = () => addCashEntry();
-  $('sync-now').onclick = async () => { const status = await syncStatus(); if (status.failed) await openSyncFailureManager(); else await safeSync(); };
+  $('sync-now').onclick = async () => { const status = await syncStatus(); if (status.failed) await openSyncFailureManager(); else { await safeSync(); await refreshFromServer({ throttleMs:0 }); } };
+  $('full-refresh').onclick = async () => { if (!confirm('ดึงข้อมูลสินค้า/ลูกค้าทั้งหมดจากเซิร์ฟเวอร์ใหม่หรือไม่? (ใช้เมื่อข้อมูลในเครื่องไม่ตรงกับเซิร์ฟเวอร์)')) return; const ok = await refreshFromServer({ force:true, throttleMs:0 }); alert(ok ? 'ดึงข้อมูลใหม่เรียบร้อย' : 'ดึงข้อมูลไม่สำเร็จ กรุณาลองใหม่'); };
   $('product-import').onclick = () => $('product-import-file').click();
   $('product-import-file').onchange = async event => {
     const file = event.target.files?.[0]; if (!file) return;
@@ -942,10 +1045,11 @@ async function init() {
   $('category-left').onclick = () => $('sale-categories').scrollBy({ left:-180, behavior:'smooth' });
   $('category-right').onclick = () => $('sale-categories').scrollBy({ left:180, behavior:'smooth' });
   $('sale-customer').addEventListener('change', updatePaymentFields);
-  window.addEventListener('online', () => { setNetworkState(); safeSync(); });
+  window.addEventListener('online', () => { setNetworkState(); safeSync().then(() => refreshFromServer()); });
   window.addEventListener('offline', setNetworkState);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && $('app-shell') && !$('app-shell').classList.contains('hidden')) refreshDailyRegister().then(() => safeSync()).catch(error => console.warn('Daily register refresh:', error.message || error)); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && $('app-shell') && !$('app-shell').classList.contains('hidden')) safeSync().then(() => refreshFromServer()); });
   setNetworkState();
+  navigator.storage?.persist?.().catch(() => {});
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./service-worker.js').catch(error => console.warn('Service Worker unavailable:', error));
   try { if (await getSession()) await startApp(); } catch (error) { showMessage(error.message || String(error), true); }
 }
