@@ -175,6 +175,92 @@ function updatePaymentFields() {
   $('cash-change').textContent = `เงินทอน ${money(Math.max(0, received - total))}`;
 }
 
+// ---- จัดการสินค้าหลายรายการ ----
+const picked = new Set();
+let pageIds = [], filteredIds = [];
+
+function categoryLabel(c) {
+  const parent = state.categories.find(x => x.id === c.parentId);
+  return parent ? `${parent.name} › ${c.name}` : c.name;
+}
+
+function productMeta(product, variant) {
+  const names = state.categories.filter(c => (product.categoryIds || []).includes(c.id)).map(categoryLabel);
+  const units = (variant.fractions || []).map(f => f.name);
+  return [names.join(', '), product.minStockAlert ? `ขั้นต่ำ ${product.minStockAlert}` : '', units.length ? `แบ่งขาย: ${units.join(', ')}` : '']
+    .filter(Boolean).map(text => ` · ${esc(text)}`).join('');
+}
+
+function updateBulkBar() {
+  $('bulk-count').textContent = `เลือก ${picked.size.toLocaleString('th-TH')} สินค้า`;
+  $('bulk-page').checked = pageIds.length > 0 && pageIds.every(id => picked.has(id));
+}
+
+async function applyBulk(change, newCategory = null) {
+  const products = state.products.filter(p => picked.has(p.id));
+  if (!products.length) throw new Error('ยังไม่ได้เลือกสินค้า');
+  let count = 0;
+  const touched = [];
+  for (const product of products) if (change(product) !== false) { product.dirty = true; touched.push(product); count++; }
+  bumpDataVersion();
+  await saveState({ products: touched, categories: newCategory ? [newCategory] : [], meta: false });
+  picked.clear();
+  renderCategories(); renderSettings(); renderSaleProducts(); renderProducts();
+  safeSync();
+  alert(`แก้ไขแล้ว ${count} สินค้า${count < products.length ? ` (ข้าม ${products.length - count})` : ''}`);
+}
+
+async function openBulk(kind) {
+  if (!picked.size) return alert('กรุณาติ๊กเลือกสินค้าก่อน');
+  await refreshFromServer({ throttleMs: 0 }); // ดึงราคา/สต็อกล่าสุดก่อนแก้ กันข้อมูลเก่าเขียนทับ
+  const options = list => list.map(c => `<option value="${esc(c.id)}">${esc(categoryLabel(c))}</option>`).join('');
+  if (kind === 'category') {
+    modalForm(`กลุ่ม / หมวดหมู่ (${picked.size} สินค้า)`, `
+      <label class="stack">หมวดหมู่ที่มีอยู่<select class="field" name="target"><option value="">— สร้างใหม่ —</option>${options(state.categories)}</select></label>
+      <label class="stack">ชื่อใหม่ (เมื่อสร้างใหม่)<input class="field" name="name"></label>
+      <label class="stack">อยู่ในกลุ่ม<select class="field" name="parent"><option value="">— ไม่มี (สร้างเป็นกลุ่มหลัก) —</option>${options(state.categories.filter(c => !c.parentId))}</select></label>
+      <label class="stack">วิธีจัด<select class="field" name="mode"><option value="move">ย้าย (แทนหมวดเดิม)</option><option value="add">เพิ่ม (เก็บหมวดเดิมไว้)</option></select></label>`, async form => {
+      let id = form.get('target'), created = null;
+      if (!id) { created = addCategory({ name: form.get('name'), parentId: form.get('parent') || null }); id = created.id; }
+      await applyBulk(p => { p.categoryIds = form.get('mode') === 'add' ? [...new Set([...(p.categoryIds || []), id])] : [id]; }, created);
+    });
+  } else if (kind === 'min') {
+    modalForm(`สต็อกขั้นต่ำ (${picked.size} สินค้า)`, '<label class="stack">จำนวนขั้นต่ำ<input class="field" name="min" type="number" min="0" step="any" required></label>', async form => {
+      const min = Number(form.get('min'));
+      if (!(min >= 0)) throw new Error('จำนวนไม่ถูกต้อง');
+      await applyBulk(p => { p.minStockAlert = min; });
+    });
+  } else {
+    modalForm(`เพิ่มหน่วยย่อย (${picked.size} สินค้า)`, `
+      <label class="stack">ชื่อหน่วยย่อย<input class="field" name="name" required placeholder="เช่น เมตร"></label>
+      <label class="stack">1 หน่วยหลัก แบ่งได้กี่หน่วยย่อย<input class="field" name="ratio" type="number" min="0" step="any" required></label>
+      <label class="stack">ราคาต่อหน่วยย่อย (เว้นว่าง = ราคาหลัก ÷ จำนวน)<input class="field" name="price" type="number" min="0" step="0.01"></label>`, async form => {
+      const name = String(form.get('name')).trim(), ratio = Number(form.get('ratio')), entered = String(form.get('price')).trim();
+      if (!name || !(ratio > 0)) throw new Error('กรุณาระบุชื่อและจำนวนให้ถูกต้อง');
+      await applyBulk(p => {
+        const variant = (p.variants || []).find(v => v.active !== false);
+        if (!variant || (variant.fractions || []).some(f => f.name === name)) return false;
+        const price = entered ? Number(entered) : roundMoney(Number(variant.price) / ratio);
+        if (!(price > 0)) return false;
+        variant.fractions = [...(variant.fractions || []), { id: newId(), name, ratio, price, barcode: '' }];
+      });
+    });
+  }
+}
+
+function initBulk() {
+  $('product-table').addEventListener('change', event => {
+    const id = event.target.dataset.pick;
+    if (!id) return;
+    event.target.checked ? picked.add(id) : picked.delete(id);
+    renderProducts();
+  });
+  $('bulk-page').onchange = event => { pageIds.forEach(id => event.target.checked ? picked.add(id) : picked.delete(id)); renderProducts(); };
+  $('bulk-all').onclick = () => { filteredIds.forEach(id => picked.add(id)); renderProducts(); };
+  $('bulk-clear').onclick = () => { picked.clear(); renderProducts(); };
+  document.querySelectorAll('[data-bulk]').forEach(button => button.onclick = () => openBulk(button.dataset.bulk).catch(error => alert(error.message || String(error))));
+}
+
 function renderProducts() {
   const query = ($('product-filter').value || '').trim().toLocaleLowerCase('th');
   const rows = getVariantRows().filter(({product,variant}) => !query || [product.name,product.code,variant.barcode,variant.sku].some(x => String(x || '').toLocaleLowerCase('th').includes(query)));
@@ -182,7 +268,9 @@ function renderProducts() {
   const pageCount = Math.max(1,Math.ceil(rows.length / pageSize));
   productPage = Math.min(productPage,pageCount);
   const visible = rows.slice((productPage-1)*pageSize,productPage*pageSize);
-  $('product-table').innerHTML = visible.map(({product,variant}) => `<tr><td><b>${esc(product.name)}</b><div class="muted">${esc(variant.name)}</div></td><td>${esc(product.code || variant.sku || variant.barcode || '-')}</td><td>${money(variant.price)}</td><td>${Number(variant.stock || 0).toLocaleString('th-TH')}</td><td><div class="row"><button class="btn small" data-edit-product="${esc(product.id)}">แก้ไข</button><button class="btn small" data-adjust-stock="${esc(variant.id)}">ปรับสต็อก</button><button class="btn small danger" data-delete-product="${esc(product.id)}">ปิดใช้</button></div></td></tr>`).join('') || '<tr><td colspan="5" class="empty">ไม่มีสินค้า</td></tr>';
+  $('product-table').innerHTML = visible.map(({product,variant}) => `<tr><td><input type="checkbox" data-pick="${esc(product.id)}" ${picked.has(product.id) ? 'checked' : ''} style="width:22px;height:22px"></td><td><b>${esc(product.name)}</b><div class="muted">${esc(variant.name)}${productMeta(product, variant)}</div></td><td>${esc(product.code || variant.sku || variant.barcode || '-')}</td><td>${money(variant.price)}</td><td>${Number(variant.stock || 0).toLocaleString('th-TH')}</td><td><div class="row"><button class="btn small" data-edit-product="${esc(product.id)}">แก้ไข</button><button class="btn small" data-adjust-stock="${esc(variant.id)}">ปรับสต็อก</button><button class="btn small danger" data-delete-product="${esc(product.id)}">ปิดใช้</button></div></td></tr>`).join('') || '<tr><td colspan="5" class="empty">ไม่มีสินค้า</td></tr>';
+  pageIds = visible.map(row => row.product.id); filteredIds = rows.map(row => row.product.id);
+  updateBulkBar();
   $('product-page-label').textContent = `แสดง ${rows.length ? (productPage-1)*pageSize+1 : 0}-${Math.min(productPage*pageSize,rows.length)} จาก ${rows.length} รุ่นสินค้า · หน้า ${productPage}/${pageCount}`;
   $('product-page-prev').disabled = productPage <= 1;
   $('product-page-next').disabled = productPage >= pageCount;
@@ -1014,6 +1102,7 @@ async function init() {
   $('sale-submit').onclick = () => submitSale().catch(error => alert(error.message || String(error)));
   $('hold-bill').onclick = () => holdCurrentBill();
   $('recall-bill').onclick = () => recallHeldBill();
+  initBulk();
   $('product-add').onclick = addProductDialog;
   $('customer-add').onclick = addCustomerDialog;
   $('supplier-add').onclick = addSupplierDialog;
