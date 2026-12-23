@@ -4,7 +4,7 @@ export const APP_VERSION = '1.0.2';
 export const DB_NAME = 'smart-pos-v100';
 export const DB_VERSION = 2;
 // ต้องตรงกับ pos_schema_version() ในฐานข้อมูล
-export const SCHEMA_VERSION = 101;
+export const SCHEMA_VERSION = 102;
 export const BUSINESS_TIME_ZONE = 'Asia/Bangkok';
 export const money = value => new Intl.NumberFormat('th-TH', { style: 'currency', currency: 'THB' }).format(Number(value || 0));
 export const roundMoney = value => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;

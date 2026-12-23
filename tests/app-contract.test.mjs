@@ -80,6 +80,9 @@ test('Product health check offers targeted repairs and editable findings', () =>
   assert.match(productFeature, /data-health-edit=/);
   assert.match(productFeature, /repairProductWhitespace\(state\.products\)/);
   assert.match(productFeature, /addMissingVariant/);
+  assert.match(productFeature, /data-health-delete=/);
+  assert.match(productFeature, /type === 'product-code-duplicate'/);
+  assert.match(productFeature, /p_kind:'product-permanent'/);
 });
 
 test('Every RPC called by the new app is declared and granted in the SQL contract', () => {
