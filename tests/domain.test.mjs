@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addProduct, addCategory, addToCart, cartTotals, applyLocalSale, getState } from '../src/data/repository.js';
+import { addProduct, addCategory, addToCart, cartTotals, applyLocalSale, getState, calculateSellingPrice } from '../src/data/repository.js';
 import { parseProductCsv } from '../src/features/product-management.js';
 import { playSoundEffect } from '../src/services/sound-effects.js';
 import { getDailyRegisterId } from '../src/services/daily-register.js';
@@ -82,6 +82,27 @@ test('Missing sale price defaults to the entered cost price', () => {
   const product = addProduct({ name:'สินค้าไม่มีราคาขาย', code:'TEST-COST', costPrice:17.5, stock:2 });
   assert.equal(product.variants[0].price, 17.5);
   assert.equal(product.variants[0].costPrice, 17.5);
+});
+
+test('Selling price calculator and fractional product creation validate their values', () => {
+  assert.equal(calculateSellingPrice(100, 25), 125);
+  assert.throws(() => calculateSellingPrice(-1, 25), /ราคาทุน/);
+  assert.throws(() => calculateSellingPrice(100, -5), /กำไร/);
+  const product = addProduct({
+    name:'สินค้าแยกหน่วย',
+    code:'TEST-FRACTION-CREATE',
+    price:120,
+    costPrice:80,
+    stock:10,
+    fractions:[{ name:'แพ็ก', ratio:12, price:12, barcode:'TEST-FRACTION-BARCODE' }]
+  });
+  assert.equal(product.variants[0].fractions[0].name, 'แพ็ก');
+  assert.equal(product.variants[0].fractions[0].ratio, 12);
+  assert.throws(() => addProduct({
+    name:'หน่วยย่อยผิด',
+    code:'TEST-FRACTION-BAD',
+    fractions:[{ name:'ชิ้น', ratio:0, price:5, barcode:'' }]
+  }), /อัตราส่วนหน่วยย่อย/);
 });
 
 test('Explicit zero prices are preserved and blank CSV prices alone use cost', () => {

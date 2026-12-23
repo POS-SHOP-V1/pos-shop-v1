@@ -81,6 +81,14 @@ export function parseProductCsv(text, existingProducts, makeId, roundMoneyValue)
   return { products:[...grouped.values()], missingCostCount, zeroPriceCount };
 }
 
+export function calculateSellingPrice(cost, profitPercent) {
+  const costValue = Number(cost);
+  const profitValue = Number(profitPercent);
+  if (!Number.isFinite(costValue) || costValue < 0) throw new Error('ราคาทุนต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป');
+  if (!Number.isFinite(profitValue) || profitValue < 0) throw new Error('กำไรต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป');
+  return Math.round((costValue * (1 + profitValue / 100)) * 100) / 100;
+}
+
 export function createProductManagement({
   $, esc, money, newId, roundMoney, debounce, state, addProduct, addCategory,
   saveState, bumpDataVersion, enqueueOperation, listQueuedOperations,
@@ -415,9 +423,10 @@ export function createProductManagement({
       <label class="stack">รหัสสินค้า<input class="field" name="code" value="${esc(product.code || '')}"></label>
       <label class="stack">บาร์โค้ดรุ่นหลัก<input class="field" name="barcode" value="${esc(variant.barcode || '')}"></label>
       <label class="stack">รูปสินค้า<input class="field" name="image" type="file" accept="image/*"></label>
-      <div class="form-grid"><label class="stack">ราคาขาย<input class="field" name="price" type="number" min="0" step="0.01" value="${variant.price}"></label><label class="stack">ราคาทุน<input class="field" name="cost" type="number" min="0" step="0.0001" value="${variant.costPrice}"></label></div>
-      <div class="notice">เพิ่มหน่วยย่อยให้รุ่นหลัก: ระบุอัตราส่วนว่าหน่วยย่อยกี่หน่วยเท่ากับ 1 หน่วยหลัก</div>
-      <div class="form-grid"><label class="stack">ชื่อหน่วยย่อย<input class="field" name="fractionName" placeholder="เช่น ครึ่งชิ้น"></label><label class="stack">อัตราส่วน<input class="field" name="fractionRatio" type="number" min="0.000001" step="0.000001" placeholder="เช่น 2"></label><label class="stack">ราคาขายหน่วยย่อย<input class="field" name="fractionPrice" type="number" min="0" step="0.01" placeholder="เช่น 15"></label><label class="stack">บาร์โค้ดหน่วยย่อย<input class="field" name="fractionBarcode"></label></div>
+      <div class="form-grid"><label class="stack">ราคาทุน<input class="field" id="edit-product-cost" name="cost" type="number" min="0" step="0.0001" value="${variant.costPrice}"></label><label class="stack">กำไร (%)<input class="field" id="edit-product-margin" name="margin" type="number" min="0" step="0.01" placeholder="เช่น 30"></label><label class="stack">ราคาขาย<input class="field" id="edit-product-price" name="price" type="number" min="0" step="0.01" value="${variant.price}"></label><div class="stack"><span class="muted" style="font-size:12px">คำนวณจากต้นทุน + กำไร</span><button type="button" class="btn" id="edit-calculate-price">คำนวณราคาขาย</button></div></div>
+      <div class="notice">ขายแยกหน่วยย่อยสำหรับรุ่นหลัก: ระบุอัตราส่วนว่าหน่วยย่อยกี่หน่วยเท่ากับ 1 หน่วยหลัก</div>
+      <label class="row"><input type="checkbox" id="edit-fraction-enabled" name="fractionEnabled" ${variant.fractions?.length ? 'checked' : ''}> <span>เปิดสินค้าแบ่งขายเป็นหน่วยย่อย</span></label>
+      <div id="edit-fraction-fields" class="form-grid ${variant.fractions?.length ? '' : 'hidden'}"><button type="button" class="btn small primary wide" id="edit-add-subunit">+ เพิ่มหน่วยย่อย</button><label class="stack">ชื่อหน่วยย่อย<input class="field" name="fractionName" placeholder="เช่น ครึ่งชิ้น"></label><label class="stack">อัตราส่วน (1 หน่วยหลัก = ? หน่วยย่อย)<input class="field" name="fractionRatio" type="number" min="0.000001" step="0.000001" placeholder="เช่น 2"></label><label class="stack">ราคาขายหน่วยย่อย<input class="field" name="fractionPrice" type="number" min="0" step="0.01" placeholder="เช่น 15"></label><label class="stack">บาร์โค้ดหน่วยย่อย<input class="field" name="fractionBarcode"></label></div>
       <div class="notice">เพิ่มรุ่นสินค้าใหม่ (ถ้ามี)</div>
       <div class="form-grid"><label class="stack">ชื่อรุ่นใหม่<input class="field" name="newVariantName"></label><label class="stack">ราคาขายรุ่นใหม่<input class="field" name="newVariantPrice" type="number" min="0" step="0.01"></label><label class="stack">ราคาทุนรุ่นใหม่<input class="field" name="newVariantCost" type="number" min="0" step="0.0001"></label><label class="stack">บาร์โค้ดรุ่นใหม่<input class="field" name="newVariantBarcode"></label></div>`, async form => {
       const name = String(form.get('name') || '').trim();
@@ -430,7 +439,7 @@ export function createProductManagement({
       assertUniqueBarcode(barcode, product.id, variant.id);
       const fractionName = String(form.get('fractionName') || '').trim();
       let fraction = null;
-      if (fractionName) {
+      if (form.get('fractionEnabled') && fractionName) {
         const ratio = Number(form.get('fractionRatio'));
         if (!Number.isFinite(ratio) || ratio <= 0) throw new Error('อัตราส่วนหน่วยย่อยต้องมากกว่า 0');
         const enteredFractionPrice = String(form.get('fractionPrice') || '').trim();
@@ -443,6 +452,8 @@ export function createProductManagement({
         const fractionBarcode = String(form.get('fractionBarcode') || '').trim();
         assertUniqueBarcode(fractionBarcode, product.id);
         fraction = { id:newId(), name:fractionName, ratio, price:roundMoney(fractionPrice), barcode:fractionBarcode };
+      } else if (form.get('fractionEnabled') && !fractionName && !(variant.fractions || []).length) {
+        throw new Error('กรุณาระบุชื่อหน่วยย่อย');
       }
       const newVariantName = String(form.get('newVariantName') || '').trim();
       let newVariant = null;
@@ -453,6 +464,7 @@ export function createProductManagement({
         assertUniqueBarcode(newBarcode, product.id);
         newVariant = { id:newId(), name:newVariantName, barcode:newBarcode, sku:'', price:roundMoney(newPrice), costPrice:newCost, openingCostPrice:newCost, stock:0, openingStock:0, stockSeeded:false, active:true, fractions:[] };
       }
+      if (!form.get('fractionEnabled')) variant.fractions = [];
       const imageFile = form.get('image');
       const imageData = imageFile?.size ? await compressImageToDataUrl(imageFile) : null;
       product.name = name; product.code = code; product.dirty = true;
@@ -464,6 +476,22 @@ export function createProductManagement({
       bumpDataVersion();
       await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
     });
+    $('edit-fraction-enabled')?.addEventListener('change', event => {
+      $('edit-fraction-fields').classList.toggle('hidden', !event.target.checked);
+    });
+    $('edit-add-subunit')?.addEventListener('click', () => {
+      $('edit-fraction-fields').classList.remove('hidden');
+      $('edit-fraction-enabled').checked = true;
+      document.querySelector('[name="fractionName"]')?.focus();
+    });
+    $('edit-calculate-price')?.addEventListener('click', () => {
+      try {
+        const cost = $('edit-product-cost').value;
+        const margin = $('edit-product-margin').value;
+        if (String(margin).trim() === '') throw new Error('กรุณาระบุกำไรเป็นเปอร์เซ็นต์');
+        $('edit-product-price').value = calculateSellingPrice(cost, margin);
+      } catch (error) { alert(error.message || String(error)); }
+    });
   }
 
   function addProductDialog() {
@@ -471,12 +499,46 @@ export function createProductManagement({
       <label class="stack">ชื่อสินค้า<input class="field" name="name" required></label>
       <label class="stack">รหัสสินค้า<input class="field" name="code"></label>
       <label class="stack">บาร์โค้ด<input class="field" name="barcode"></label>
-      <div class="form-grid"><label class="stack">ราคาขาย<input class="field" name="price" type="number" min="0" step="0.01" placeholder="เว้นว่างเพื่อใช้ราคาทุน"></label><label class="stack">ราคาทุน<input class="field" name="cost" type="number" min="0" step="0.0001" value="0"></label><label class="stack">สต็อกเริ่มต้น<input class="field" name="stock" type="number" min="0" step="0.0001" value="0"></label><label class="stack">หน่วย / รุ่น<input class="field" name="variant" value="ปกติ"></label></div>
+      <div class="form-grid"><label class="stack">ราคาทุน<input class="field" id="add-product-cost" name="cost" type="number" min="0" step="0.0001" value="0"></label><label class="stack">กำไร (%)<input class="field" id="add-product-margin" name="margin" type="number" min="0" step="0.01" placeholder="เช่น 30"></label><label class="stack">ราคาขาย<input class="field" id="add-product-price" name="price" type="number" min="0" step="0.01" placeholder="เว้นว่างเพื่อใช้ราคาทุน"></label><div class="stack"><span class="muted" style="font-size:12px">คำนวณจากต้นทุน + กำไร</span><button type="button" class="btn" id="add-calculate-price">คำนวณราคาขาย</button></div><label class="stack">สต็อกเริ่มต้น<input class="field" name="stock" type="number" min="0" step="0.0001" value="0"></label><label class="stack">หน่วย / รุ่น<input class="field" name="variant" value="ปกติ"></label></div>
+      <label class="row"><input type="checkbox" id="add-fraction-enabled" name="fractionEnabled"> <span>เปิดสินค้าแบ่งขายเป็นหน่วยย่อย</span></label>
+      <div id="add-fraction-fields" class="form-grid hidden"><button type="button" class="btn small primary wide" id="add-subunit">+ เพิ่มหน่วยย่อย</button><label class="stack">ชื่อหน่วยย่อย<input class="field" name="fractionName" placeholder="เช่น แผง / แพ็ก"></label><label class="stack">อัตราส่วน (1 หน่วยหลัก = ? หน่วยย่อย)<input class="field" name="fractionRatio" type="number" min="0.000001" step="0.000001" placeholder="เช่น 12"></label><label class="stack">ราคาขายหน่วยย่อย<input class="field" name="fractionPrice" type="number" min="0" step="0.01"></label><label class="stack">บาร์โค้ดหน่วยย่อย<input class="field" name="fractionBarcode"></label></div>
       <div class="stack"><b>หมวดหมู่ (เลือกได้หลายหมวด)</b><div class="form-grid">${state.categories.map(category => `<label class="row"><input type="checkbox" name="categories" value="${esc(category.id)}"> <span>${category.parentId ? '↳ ' : ''}${esc(category.name)}</span></label>`).join('')}</div></div>`, async form => {
       assertUniqueProductCode(form.get('code'));
       assertUniqueBarcode(form.get('barcode'));
-      const product = addProduct({ name:form.get('name'), code:form.get('code'), price:form.get('price'), costPrice:form.get('cost'), stock:form.get('stock'), variantName:form.get('variant'), categoryIds:form.getAll('categories'), barcode:form.get('barcode') });
+      const fractionName = String(form.get('fractionName') || '').trim();
+      const fractions = [];
+      if (form.get('fractionEnabled') && fractionName) {
+        const ratio = Number(form.get('fractionRatio'));
+        if (!Number.isFinite(ratio) || ratio <= 0) throw new Error('อัตราส่วนหน่วยย่อยต้องมากกว่า 0');
+        const cost = parseNonNegative(form.get('cost'), 'ราคาทุน');
+        const mainPriceText = String(form.get('price') || '').trim();
+        const mainPrice = mainPriceText ? parseNonNegative(mainPriceText, 'ราคาขาย', cost) : cost;
+        const fractionPriceText = String(form.get('fractionPrice') || '').trim();
+        const fractionPrice = fractionPriceText ? parseNonNegative(fractionPriceText, 'ราคาขายหน่วยย่อย') : roundMoney(mainPrice / ratio);
+        const fractionBarcode = String(form.get('fractionBarcode') || '').trim();
+        assertUniqueBarcode(fractionBarcode);
+        fractions.push({ name:fractionName, ratio, price:fractionPrice, barcode:fractionBarcode });
+      } else if (form.get('fractionEnabled') && !fractionName) {
+        throw new Error('กรุณาระบุชื่อหน่วยย่อย');
+      }
+      const product = addProduct({ name:form.get('name'), code:form.get('code'), price:form.get('price'), costPrice:form.get('cost'), stock:form.get('stock'), variantName:form.get('variant'), categoryIds:form.getAll('categories'), barcode:form.get('barcode'), fractions });
       await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
+    });
+    $('add-fraction-enabled')?.addEventListener('change', event => {
+      $('add-fraction-fields').classList.toggle('hidden', !event.target.checked);
+    });
+    $('add-subunit')?.addEventListener('click', () => {
+      $('add-fraction-fields').classList.remove('hidden');
+      $('add-fraction-enabled').checked = true;
+      document.querySelector('[name="fractionName"]')?.focus();
+    });
+    $('add-calculate-price')?.addEventListener('click', () => {
+      try {
+        const cost = $('add-product-cost').value;
+        const margin = $('add-product-margin').value;
+        if (String(margin).trim() === '') throw new Error('กรุณาระบุกำไรเป็นเปอร์เซ็นต์');
+        $('add-product-price').value = calculateSellingPrice(cost, margin);
+      } catch (error) { alert(error.message || String(error)); }
     });
   }
 

@@ -15,7 +15,11 @@ const worker = readFileSync(resolve(root, 'service-worker.js'), 'utf8');
 test('Every static app element referenced by app.js exists in index.html', () => {
   const refs = [...appSources.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
-  const dynamic = new Set(['modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done','bulk-page']);
+  const dynamic = new Set([
+    'modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done','bulk-page',
+    'edit-fraction-enabled','edit-fraction-fields','edit-add-subunit','edit-calculate-price','edit-product-cost','edit-product-margin','edit-product-price',
+    'add-fraction-enabled','add-fraction-fields','add-subunit','add-calculate-price','add-product-cost','add-product-margin','add-product-price'
+  ]);
   const missing = [...new Set(refs)].filter(id => !ids.has(id) && !dynamic.has(id));
   assert.deepEqual(missing, []);
 });
@@ -59,6 +63,13 @@ test('Bulk product actions include stock, minimum, category, and discontinuation
   assert.match(productFeature, /stockSeeded[\s\S]*?openingStock\s*=\s*value/);
   assert.match(productFeature, /p_mode:'SET', p_value:value/);
   assert.match(productFeature, /state\.products\.flatMap\(product => \(product\.variants \|\| \[\]\)\.map/);
+});
+
+test('Add and edit subunit buttons activate fractional sale fields', () => {
+  assert.match(productFeature, /\$\('add-subunit'\)\?\.addEventListener[\s\S]*?\$\('add-fraction-enabled'\)\.checked\s*=\s*true/);
+  assert.match(productFeature, /\$\('edit-add-subunit'\)\?\.addEventListener[\s\S]*?\$\('edit-fraction-enabled'\)\.checked\s*=\s*true/);
+  assert.match(productFeature, /กรุณาระบุชื่อหน่วยย่อย/);
+  assert.match(productFeature, /เปิดสินค้าแบ่งขายเป็นหน่วยย่อย/);
 });
 
 test('Every RPC called by the new app is declared and granted in the SQL contract', () => {
