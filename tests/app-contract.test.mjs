@@ -12,7 +12,7 @@ const worker = readFileSync(resolve(root, 'service-worker.js'), 'utf8');
 test('Every static app element referenced by app.js exists in index.html', () => {
   const refs = [...app.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
-  const dynamic = new Set(['modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print']);
+  const dynamic = new Set(['modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done']);
   const missing = [...new Set(refs)].filter(id => !ids.has(id) && !dynamic.has(id));
   assert.deepEqual(missing, []);
 });
@@ -26,7 +26,7 @@ test('Every RPC called by the new app is declared and granted in the SQL contrac
 });
 
 test('PWA shell precache references files that exist', () => {
-  const assetsBlock = worker.match(/const CORE_ASSETS = \[([\s\S]*?)\];/);
+  const assetsBlock = worker.match(/const SHELL = \[([\s\S]*?)\];/);
   assert.ok(assetsBlock);
   const assets = [...assetsBlock[1].matchAll(/'([^']+)'/g)].map(match => match[1]);
   for (const asset of assets) {

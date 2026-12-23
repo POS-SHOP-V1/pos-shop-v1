@@ -34,7 +34,7 @@ begin
         'is_pos_owner','pos_schema_version','bootstrap_first_owner','ensure_daily_register','record_cash_entry',
         'seed_variant_stock','seed_customer_debt','create_sale','process_return',
         'receive_customer_payment','adjust_stock','receive_goods','close_shift',
-        'delete_entity','pay_payable','protect_closed_shift','protect_closed_cash_ledger'
+        'delete_entity','pay_payable','report_summary','protect_closed_shift','protect_closed_cash_ledger'
       ])
   ) then
     raise exception 'ติดตั้งไม่ได้: พบชื่อฟังก์ชันที่ SMART-POS ต้องใช้ใน schema public อยู่แล้ว กรุณาตรวจสอบและใช้ฐานข้อมูล Supabase ใหม่';
@@ -578,6 +578,43 @@ begin
  return jsonb_build_object('payable_id',ap.id,'amount',ap.amount,'cash_ledger_id',v_id);
 end $$;
 
+create or replace function public.report_summary(p_from date,p_to date,p_check_refs text[] default '{}')
+returns jsonb language plpgsql stable security definer set search_path=public,pg_temp as $$
+declare v_from timestamptz; v_to timestamptz; v_days jsonb; v_known jsonb;
+begin
+ if not public.is_pos_owner() then raise exception 'ไม่มีสิทธิ์'; end if;
+ if p_from is null or p_to is null or p_to<p_from or p_to-p_from>400 then raise exception 'ช่วงวันที่ไม่ถูกต้อง'; end if;
+ v_from:=p_from::timestamp at time zone 'Asia/Bangkok';
+ v_to:=(p_to+1)::timestamp at time zone 'Asia/Bangkok';
+ with d as (select (p_from+n) as day from generate_series(0,p_to-p_from) n),
+ bs as (
+  select (created_at at time zone 'Asia/Bangkok')::date as day, count(*) as n, sum(total) as sales,
+   coalesce(sum(total) filter (where payment_method='CASH'),0) as cash_sales,
+   coalesce(sum(total) filter (where payment_method='TRANSFER'),0) as transfer_sales,
+   coalesce(sum(total) filter (where payment_method='CREDIT'),0) as credit_sales
+  from public.bills where created_at>=v_from and created_at<v_to group by 1),
+ rt as (
+  select (r.created_at at time zone 'Asia/Bangkok')::date as day, sum(r.total) as total,
+   coalesce(sum(r.total) filter (where b.payment_method='CASH'),0) as cash_returns,
+   coalesce(sum(r.total) filter (where b.payment_method='TRANSFER'),0) as transfer_returns
+  from public.returns r join public.bills b on b.id=r.bill_id where r.created_at>=v_from and r.created_at<v_to group by 1),
+ cl as (
+  select s.business_date as day, sum(l.income) as cash_in, sum(l.expense) as cash_out
+  from public.cash_ledger l join public.shifts s on s.id=l.shift_id
+  where s.business_date between p_from and p_to group by 1)
+ select coalesce(jsonb_agg(jsonb_build_object(
+   'date',d.day,'bills',coalesce(bs.n,0),'sales',coalesce(bs.sales,0),
+   'cash_sales',coalesce(bs.cash_sales,0),'transfer_sales',coalesce(bs.transfer_sales,0),'credit_sales',coalesce(bs.credit_sales,0),
+   'returns',coalesce(rt.total,0),'cash_returns',coalesce(rt.cash_returns,0),'transfer_returns',coalesce(rt.transfer_returns,0),
+   'cash_in',coalesce(cl.cash_in,0),'cash_out',coalesce(cl.cash_out,0)) order by d.day desc),'[]'::jsonb)
+ into v_days from d left join bs using(day) left join rt using(day) left join cl using(day);
+ select coalesce(jsonb_agg(ref),'[]'::jsonb) into v_known from (
+  select bill_number as ref from public.bills where bill_number=any(coalesce(p_check_refs,'{}'))
+  union all select return_ref from public.returns where return_ref=any(coalesce(p_check_refs,'{}'))
+  union all select operation_ref from public.cash_ledger where operation_ref=any(coalesce(p_check_refs,'{}'))) q;
+ return jsonb_build_object('days',v_days,'known_refs',v_known);
+end $$;
+
 create or replace function public.delete_entity(p_kind text,p_id uuid,p_note text) returns jsonb language plpgsql security definer set search_path=public,pg_temp as $$
 begin if not public.is_pos_owner() then raise exception 'ไม่มีสิทธิ์'; end if;
  case lower(p_kind)
@@ -630,6 +667,7 @@ revoke execute on function public.receive_goods(text,uuid,text,integer,timestamp
 revoke execute on function public.close_shift(uuid,numeric,text) from public,anon;
 revoke execute on function public.delete_entity(text,uuid,text) from public,anon;
 revoke execute on function public.pay_payable(uuid,uuid,text,text) from public,anon;
+revoke execute on function public.report_summary(date,date,text[]) from public,anon;
 
 revoke all on all tables in schema public from anon;
 revoke all on all sequences in schema public from anon;
@@ -659,6 +697,7 @@ grant execute on function public.receive_goods(text,uuid,text,integer,timestampt
 grant execute on function public.close_shift(uuid,numeric,text) to authenticated;
 grant execute on function public.delete_entity(text,uuid,text) to authenticated;
 grant execute on function public.pay_payable(uuid,uuid,text,text) to authenticated;
+grant execute on function public.report_summary(date,date,text[]) to authenticated;
 
 -- 6. Storage buckets used by the HTML application
 insert into storage.buckets(id,name,public,file_size_limit,allowed_mime_types)
