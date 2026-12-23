@@ -10,6 +10,77 @@ const PRODUCT_COLUMNS = [
   { id:'status', label:'สถานะ' }
 ];
 
+function parseCsv(text) {
+  const rows = []; let row = [], field = '', quoted = false;
+  const input = String(text || '').replace(/^\uFEFF/, '');
+  for (let i=0; i<input.length; i++) {
+    const char = input[i], next = input[i+1];
+    if (char === '"' && quoted && next === '"') { field += '"'; i++; }
+    else if (char === '"') quoted = !quoted;
+    else if (char === ',' && !quoted) { row.push(field); field=''; }
+    else if ((char === '\n' || char === '\r') && !quoted) {
+      if (char === '\r' && next === '\n') i++;
+      row.push(field); field='';
+      if (row.some(value => value !== '')) rows.push(row);
+      row=[];
+    } else field += char;
+  }
+  if (quoted) throw new Error('CSV มีเครื่องหมายอัญประกาศที่ไม่ปิด');
+  row.push(field); if (row.some(value => value !== '')) rows.push(row);
+  return rows;
+}
+
+export function parseProductCsv(text, existingProducts, makeId, roundMoneyValue) {
+  const rows = parseCsv(text);
+  if (rows.length < 2) throw new Error('ไฟล์ CSV ไม่มีข้อมูลสินค้า');
+  const headers = rows.shift().map(value => value.trim().toLocaleLowerCase('th'));
+  const findIndex = (...names) => headers.findIndex(header => names.some(name => header === name.toLocaleLowerCase('th')));
+  const idx = {
+    name:findIndex('ชื่อสินค้า','name'), code:findIndex('รหัสสินค้า','sku','code'), variant:findIndex('รุ่น','variant'),
+    barcode:findIndex('บาร์โค้ด','barcode'), price:findIndex('ราคาขาย','price'), cost:findIndex('ราคาทุน','cost'), stock:findIndex('คงเหลือ','stock')
+  };
+  if (idx.name < 0) throw new Error('CSV ต้องมีคอลัมน์ ชื่อสินค้า');
+  const grouped = new Map();
+  const importedCodes = new Set();
+  const importedBarcodes = new Set();
+  const existingCodes = new Set(existingProducts.map(product => String(product.code || '').trim().toLocaleLowerCase('th')).filter(Boolean));
+  const existingBarcodes = new Set(existingProducts.flatMap(product => (product.variants || []).flatMap(variant => [
+    variant.barcode, variant.sku, ...(variant.fractions || []).map(fraction => fraction.barcode)
+  ])).map(value => String(value || '').trim().toLocaleLowerCase('th')).filter(Boolean));
+  let missingCostCount = 0, zeroPriceCount = 0;
+  for (const [rowIndex, row] of rows.entries()) {
+    const name = String(row[idx.name] || '').trim();
+    if (!name) continue;
+    const code = idx.code < 0 ? '' : String(row[idx.code] || '').trim();
+    const key = `${code}::${name}`;
+    const normalizedCode = code.toLocaleLowerCase('th');
+    if (normalizedCode && !grouped.has(key)) {
+      if (existingCodes.has(normalizedCode) || importedCodes.has(normalizedCode)) throw new Error(`รหัสสินค้าซ้ำในไฟล์หรือมีอยู่แล้วในระบบ: ${code} (แถว ${rowIndex + 2})`);
+      importedCodes.add(normalizedCode);
+    }
+    if (!grouped.has(key)) grouped.set(key, { id:makeId(), code, name, imageUrl:'', imageLocalData:'', imageRemoteUrl:'', minStockAlert:0, active:true, dirty:true, serverSynced:false, categoryIds:[], variants:[] });
+    const product = grouped.get(key);
+    const costText = idx.cost < 0 ? '' : String(row[idx.cost] || '').trim();
+    const priceText = idx.price < 0 ? '' : String(row[idx.price] || '').trim();
+    const stockText = idx.stock < 0 ? '' : String(row[idx.stock] || '').trim();
+    const cost = costText ? Number(costText) : 0;
+    const price = priceText ? Number(priceText) : cost;
+    const stock = stockText ? Number(stockText) : 0;
+    if (!Number.isFinite(price) || price < 0 || !Number.isFinite(cost) || cost < 0 || !Number.isFinite(stock) || stock < 0) throw new Error(`ข้อมูลราคา/ทุน/สต็อกไม่ถูกต้อง: ${name}`);
+    if (!costText) missingCostCount++;
+    if (price === 0) zeroPriceCount++;
+    const barcode = idx.barcode < 0 ? '' : String(row[idx.barcode] || '').trim();
+    const normalizedBarcode = barcode.toLocaleLowerCase('th');
+    if (normalizedBarcode && (existingBarcodes.has(normalizedBarcode) || importedBarcodes.has(normalizedBarcode))) {
+      throw new Error(`บาร์โค้ดซ้ำในไฟล์หรือมีอยู่แล้วในระบบ: ${barcode} (แถว ${rowIndex + 2})`);
+    }
+    if (normalizedBarcode) importedBarcodes.add(normalizedBarcode);
+    product.variants.push({ id:makeId(), name:idx.variant < 0 ? 'ปกติ' : String(row[idx.variant] || 'ปกติ').trim(), barcode, sku:'', price:roundMoneyValue(price), costPrice:cost, openingCostPrice:cost, stock, openingStock:stock, stockSeeded:false, active:true, fractions:[] });
+  }
+  if (!grouped.size) throw new Error('ไม่พบแถวสินค้าที่ถูกต้องในไฟล์');
+  return { products:[...grouped.values()], missingCostCount, zeroPriceCount };
+}
+
 export function createProductManagement({
   $, esc, money, newId, roundMoney, debounce, state, addProduct, addCategory,
   saveState, bumpDataVersion, enqueueOperation, listQueuedOperations,
@@ -22,7 +93,8 @@ export function createProductManagement({
   const columnStorageKey = 'smart-pos-product-columns';
   const defaultColumns = ['name','code','price','stock','status'];
   const savedColumns = localStorage.getItem(columnStorageKey);
-  let visibleColumns = new Set(savedColumns === null ? defaultColumns : savedColumns.split(',').filter(id => PRODUCT_COLUMNS.some(column => column.id === id)));
+  const parsedColumns = savedColumns?.split(',').filter(id => PRODUCT_COLUMNS.some(column => column.id === id)) || [];
+  let visibleColumns = new Set(parsedColumns.length ? parsedColumns : defaultColumns);
   const savedSort = localStorage.getItem('smart-pos-product-sort');
   let sortColumn = ['name','code','price','stock'].includes(savedSort) ? savedSort : 'name';
   let sortDescending = localStorage.getItem('smart-pos-product-sort-direction') === 'desc';
@@ -31,6 +103,35 @@ export function createProductManagement({
   function categoryLabel(category) {
     const parent = state.categories.find(item => item.id === category.parentId);
     return parent ? `${parent.name} › ${category.name}` : category.name;
+  }
+
+  function parseNonNegative(value, label, fallback = null) {
+    if (value == null || String(value).trim() === '') {
+      if (fallback !== null) return fallback;
+      throw new Error(`กรุณาระบุ${label}`);
+    }
+    const number = Number(value);
+    if (!Number.isFinite(number) || number < 0) throw new Error(`${label} ต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป`);
+    return number;
+  }
+
+  function assertUniqueProductCode(code, exceptId = null) {
+    const normalized = String(code || '').trim().toLocaleLowerCase('th');
+    if (normalized && state.products.some(product => product.id !== exceptId && String(product.code || '').trim().toLocaleLowerCase('th') === normalized)) {
+      throw new Error(`รหัสสินค้าซ้ำ: ${code}`);
+    }
+  }
+
+  function assertUniqueBarcode(barcode, exceptProductId = null, exceptVariantId = null) {
+    const normalized = String(barcode || '').trim().toLocaleLowerCase('th');
+    if (!normalized) return;
+    for (const product of state.products) for (const variant of product.variants || []) {
+      if (product.id === exceptProductId && variant.id === exceptVariantId) continue;
+      if ([variant.barcode, variant.sku, ...(variant.fractions || []).map(fraction => fraction.barcode)]
+        .some(value => String(value || '').trim().toLocaleLowerCase('th') === normalized)) {
+        throw new Error(`บาร์โค้ดซ้ำ: ${barcode}`);
+      }
+    }
   }
 
   function productMeta(product, variant) {
@@ -238,15 +339,15 @@ export function createProductManagement({
     const pageCount = Math.max(1,Math.ceil(rows.length / pageSize));
     productPage = Math.min(productPage,pageCount);
     const visible = rows.slice((productPage-1)*pageSize,productPage*pageSize);
-    $('product-table').innerHTML = visible.map(row => `<tr><td><input type="checkbox" data-pick="${esc(row.product.id)}" ${picked.has(row.product.id) ? 'checked' : ''} style="width:22px;height:22px"></td>${PRODUCT_COLUMNS.filter(column => visibleColumns.has(column.id)).map(column => `<td>${renderProductColumn(column.id, row)}</td>`).join('')}<td><div class="row"><button class="btn small" data-edit-product="${esc(row.product.id)}">แก้ไข</button>${row.variant.active !== false ? `<button class="btn small" data-adjust-stock="${esc(row.variant.id)}">ปรับสต็อก</button>` : ''}<button class="btn small ${row.product.active === false ? '' : 'danger'}" data-toggle-product="${esc(row.product.id)}" data-active="${row.product.active === false ? 'true' : 'false'}">${row.product.active === false ? 'เปิดขาย' : 'เลิกขาย'}</button></div></td></tr>`).join('') || `<tr><td colspan="${visibleColumns.size + 2}" class="empty">ไม่มีสินค้า</td></tr>`;
-    pageIds = visible.map(row => row.product.id);
+    $('product-table').innerHTML = visible.map(row => `<tr><td><input type="checkbox" data-pick="${esc(row.product.id)}" ${picked.has(row.product.id) ? 'checked' : ''} style="width:22px;height:22px"></td>${PRODUCT_COLUMNS.filter(column => visibleColumns.has(column.id)).map(column => `<td>${renderProductColumn(column.id, row)}</td>`).join('')}<td><div class="row"><button class="btn small" data-edit-product="${esc(row.product.id)}" data-edit-variant="${esc(row.variant.id)}">แก้ไข</button>${row.variant.active !== false ? `<button class="btn small" data-adjust-stock="${esc(row.variant.id)}">ปรับสต็อก</button>` : ''}<button class="btn small ${row.product.active === false ? '' : 'danger'}" data-toggle-product="${esc(row.product.id)}" data-active="${row.product.active === false ? 'true' : 'false'}">${row.product.active === false ? 'เปิดขาย' : 'เลิกขาย'}</button></div></td></tr>`).join('') || `<tr><td colspan="${visibleColumns.size + 2}" class="empty">ไม่มีสินค้า</td></tr>`;
+    pageIds = [...new Set(visible.map(row => row.product.id))];
     filteredIds = rows.map(row => row.product.id);
     updateBulkBar();
     $('product-filter-clear').disabled = !query && !groupId && !categoryId && !statusFilter && !priceFilter && !costFilter && !imageFilter;
     $('product-page-label').textContent = `แสดง ${rows.length ? (productPage-1)*pageSize+1 : 0}-${Math.min(productPage*pageSize,rows.length)} จาก ${rows.length} รุ่นสินค้า · หน้า ${productPage}/${pageCount}`;
     $('product-page-prev').disabled = productPage <= 1;
     $('product-page-next').disabled = productPage >= pageCount;
-    $('product-table').querySelectorAll('[data-edit-product]').forEach(button => button.addEventListener('click', () => editProduct(button.dataset.editProduct)));
+    $('product-table').querySelectorAll('[data-edit-product]').forEach(button => button.addEventListener('click', () => editProduct(button.dataset.editProduct, button.dataset.editVariant)));
     $('product-table').querySelectorAll('[data-toggle-product]').forEach(button => button.addEventListener('click', () => {
       const product = state.products.find(item => item.id === button.dataset.toggleProduct);
       if (!product) return;
@@ -256,7 +357,9 @@ export function createProductManagement({
         .then(() => alert(active ? 'เปิดขายสินค้าแล้ว' : 'เลิกขายสินค้าแล้ว'))
         .catch(error => alert(error.message || String(error)));
     }));
-    $('product-table').querySelectorAll('[data-adjust-stock]').forEach(button => button.addEventListener('click', () => adjustStock(button.dataset.adjustStock)));
+    $('product-table').querySelectorAll('[data-adjust-stock]').forEach(button => button.addEventListener('click', () =>
+      adjustStock(button.dataset.adjustStock).catch(error => alert(error.message || String(error)))
+    ));
   }
 
   async function adjustStock(variantId) {
@@ -265,11 +368,16 @@ export function createProductManagement({
     if (!product || !variant) return;
     const mode = (prompt(`ปรับสต็อก ${product.name} (${variant.name})\nพิมพ์ ADD เพื่อเพิ่ม หรือ SET เพื่อตั้งยอดใหม่`, 'ADD') || '').toUpperCase();
     if (!['ADD','SET'].includes(mode)) return;
-    const value = Number(prompt(mode === 'ADD' ? 'จำนวนที่ต้องการเพิ่ม/ลด (ใช้ค่าติดลบเพื่อลด)' : 'จำนวนคงเหลือใหม่', String(mode === 'ADD' ? 1 : variant.stock)));
+    const enteredValue = prompt(mode === 'ADD' ? 'จำนวนที่ต้องการเพิ่ม/ลด (ใช้ค่าติดลบเพื่อลด)' : 'จำนวนคงเหลือใหม่', String(mode === 'ADD' ? 1 : variant.stock));
+    if (enteredValue === null || !enteredValue.trim()) return;
+    const value = Number(enteredValue);
     if (!Number.isFinite(value) || (mode === 'SET' && value < 0)) return alert('จำนวนสต็อกไม่ถูกต้อง');
+    const nextStock = mode === 'SET' ? value : Number(variant.stock || 0) + value;
+    if (!Number.isFinite(nextStock) || nextStock < 0) return alert('จำนวนสต็อกคงเหลือห้ามติดลบ');
+    if (value === 0) return alert('จำนวนที่ปรับต้องไม่เป็น 0');
     const reason = prompt('เหตุผลในการปรับสต็อก', 'ตรวจนับสินค้า') || 'ปรับสต็อก';
     const opRef = newId();
-    variant.stock = mode === 'SET' ? value : Number(variant.stock || 0) + value;
+    variant.stock = nextStock;
     await enqueueOperation({ type:'adjust-stock', args:{ p_variant_id:variantId, p_mode:mode, p_value:value, p_reason:reason, p_op_ref:opRef } });
     await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
   }
@@ -298,9 +406,9 @@ export function createProductManagement({
     } finally { bitmap.close?.(); }
   }
 
-  function editProduct(id) {
+  function editProduct(id, variantId) {
     const product = state.products.find(item => item.id === id);
-    const variant = product?.variants?.[0];
+    const variant = product?.variants?.find(item => item.id === variantId);
     if (!product || !variant) return;
     modalForm('แก้ไขสินค้า', `
       <label class="stack">ชื่อสินค้า<input class="field" name="name" required value="${esc(product.name)}"></label>
@@ -312,25 +420,47 @@ export function createProductManagement({
       <div class="form-grid"><label class="stack">ชื่อหน่วยย่อย<input class="field" name="fractionName" placeholder="เช่น ครึ่งชิ้น"></label><label class="stack">อัตราส่วน<input class="field" name="fractionRatio" type="number" min="0.000001" step="0.000001" placeholder="เช่น 2"></label><label class="stack">ราคาขายหน่วยย่อย<input class="field" name="fractionPrice" type="number" min="0" step="0.01" placeholder="เช่น 15"></label><label class="stack">บาร์โค้ดหน่วยย่อย<input class="field" name="fractionBarcode"></label></div>
       <div class="notice">เพิ่มรุ่นสินค้าใหม่ (ถ้ามี)</div>
       <div class="form-grid"><label class="stack">ชื่อรุ่นใหม่<input class="field" name="newVariantName"></label><label class="stack">ราคาขายรุ่นใหม่<input class="field" name="newVariantPrice" type="number" min="0" step="0.01"></label><label class="stack">ราคาทุนรุ่นใหม่<input class="field" name="newVariantCost" type="number" min="0" step="0.0001"></label><label class="stack">บาร์โค้ดรุ่นใหม่<input class="field" name="newVariantBarcode"></label></div>`, async form => {
-      product.name = String(form.get('name')).trim(); product.code = String(form.get('code') || '').trim(); product.dirty = true;
-      const imageFile = form.get('image');
-      if (imageFile?.size) { product.imageLocalData = await compressImageToDataUrl(imageFile); product.imageUrl = product.imageLocalData; product.imageRemoteUrl = ''; }
-      variant.barcode = String(form.get('barcode') || '').trim();
-      variant.costPrice = Number(form.get('cost') || 0); variant.price = roundMoney(Number(form.get('price') || 0) > 0 ? form.get('price') : variant.costPrice); if (!variant.stockSeeded) variant.openingCostPrice = variant.costPrice;
+      const name = String(form.get('name') || '').trim();
+      const code = String(form.get('code') || '').trim();
+      const barcode = String(form.get('barcode') || '').trim();
+      if (!name) throw new Error('กรุณาระบุชื่อสินค้า');
+      const cost = parseNonNegative(form.get('cost'), 'ราคาทุน');
+      const price = parseNonNegative(form.get('price'), 'ราคาขาย', cost);
+      assertUniqueProductCode(code, product.id);
+      assertUniqueBarcode(barcode, product.id, variant.id);
       const fractionName = String(form.get('fractionName') || '').trim();
+      let fraction = null;
       if (fractionName) {
         const ratio = Number(form.get('fractionRatio'));
-        if (!(ratio > 0)) throw new Error('อัตราส่วนหน่วยย่อยต้องมากกว่า 0');
-        variant.fractions ||= [];
-        variant.fractions.push({ id:newId(), name:fractionName, ratio, price:roundMoney(form.get('fractionPrice')), barcode:String(form.get('fractionBarcode') || '').trim() });
+        if (!Number.isFinite(ratio) || ratio <= 0) throw new Error('อัตราส่วนหน่วยย่อยต้องมากกว่า 0');
+        const enteredFractionPrice = String(form.get('fractionPrice') || '').trim();
+        const fractionPrice = enteredFractionPrice
+          ? parseNonNegative(enteredFractionPrice, 'ราคาขายหน่วยย่อย')
+          : roundMoneyValue(price / ratio);
+        if ((variant.fractions || []).some(item => item.name.trim().toLocaleLowerCase('th') === fractionName.toLocaleLowerCase('th'))) {
+          throw new Error('ชื่อหน่วยย่อยนี้มีอยู่แล้ว');
+        }
+        const fractionBarcode = String(form.get('fractionBarcode') || '').trim();
+        assertUniqueBarcode(fractionBarcode, product.id);
+        fraction = { id:newId(), name:fractionName, ratio, price:roundMoney(fractionPrice), barcode:fractionBarcode };
       }
       const newVariantName = String(form.get('newVariantName') || '').trim();
+      let newVariant = null;
       if (newVariantName) {
-        const price = Number(form.get('newVariantPrice'));
-        if (!(price >= 0)) throw new Error('กรุณาระบุราคาขายรุ่นใหม่');
-        const newCost = Number(form.get('newVariantCost') || variant.costPrice || 0);
-        product.variants.push({ id:newId(), name:newVariantName, barcode:String(form.get('newVariantBarcode') || '').trim(), sku:'', price:roundMoney(price), costPrice:newCost, openingCostPrice:newCost, stock:0, openingStock:0, stockSeeded:false, active:true, fractions:[] });
+        const newPrice = parseNonNegative(form.get('newVariantPrice'), 'ราคาขายรุ่นใหม่');
+        const newCost = parseNonNegative(form.get('newVariantCost'), 'ราคาทุนรุ่นใหม่', cost);
+        const newBarcode = String(form.get('newVariantBarcode') || '').trim();
+        assertUniqueBarcode(newBarcode, product.id);
+        newVariant = { id:newId(), name:newVariantName, barcode:newBarcode, sku:'', price:roundMoney(newPrice), costPrice:newCost, openingCostPrice:newCost, stock:0, openingStock:0, stockSeeded:false, active:true, fractions:[] };
       }
+      const imageFile = form.get('image');
+      const imageData = imageFile?.size ? await compressImageToDataUrl(imageFile) : null;
+      product.name = name; product.code = code; product.dirty = true;
+      if (imageData) { product.imageLocalData = imageData; product.imageUrl = imageData; product.imageRemoteUrl = ''; }
+      variant.barcode = barcode;
+      variant.costPrice = cost; variant.price = roundMoney(price); if (!variant.stockSeeded) variant.openingCostPrice = cost;
+      if (fraction) { variant.fractions ||= []; variant.fractions.push(fraction); }
+      if (newVariant) product.variants.push(newVariant);
       bumpDataVersion();
       await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
     });
@@ -343,59 +473,20 @@ export function createProductManagement({
       <label class="stack">บาร์โค้ด<input class="field" name="barcode"></label>
       <div class="form-grid"><label class="stack">ราคาขาย<input class="field" name="price" type="number" min="0" step="0.01" placeholder="เว้นว่างเพื่อใช้ราคาทุน"></label><label class="stack">ราคาทุน<input class="field" name="cost" type="number" min="0" step="0.0001" value="0"></label><label class="stack">สต็อกเริ่มต้น<input class="field" name="stock" type="number" min="0" step="0.0001" value="0"></label><label class="stack">หน่วย / รุ่น<input class="field" name="variant" value="ปกติ"></label></div>
       <div class="stack"><b>หมวดหมู่ (เลือกได้หลายหมวด)</b><div class="form-grid">${state.categories.map(category => `<label class="row"><input type="checkbox" name="categories" value="${esc(category.id)}"> <span>${category.parentId ? '↳ ' : ''}${esc(category.name)}</span></label>`).join('')}</div></div>`, async form => {
+      assertUniqueProductCode(form.get('code'));
+      assertUniqueBarcode(form.get('barcode'));
       const product = addProduct({ name:form.get('name'), code:form.get('code'), price:form.get('price'), costPrice:form.get('cost'), stock:form.get('stock'), variantName:form.get('variant'), categoryIds:form.getAll('categories'), barcode:form.get('barcode') });
       await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
     });
   }
 
-  function parseCsv(text) {
-    const rows = []; let row = [], field = '', quoted = false;
-    const input = String(text || '').replace(/^\uFEFF/, '');
-    for (let i=0; i<input.length; i++) {
-      const char = input[i], next = input[i+1];
-      if (char === '"' && quoted && next === '"') { field += '"'; i++; }
-      else if (char === '"') quoted = !quoted;
-      else if (char === ',' && !quoted) { row.push(field); field=''; }
-      else if ((char === '\n' || char === '\r') && !quoted) {
-        if (char === '\r' && next === '\n') i++;
-        row.push(field); field='';
-        if (row.some(value => value !== '')) rows.push(row);
-        row=[];
-      } else field += char;
-    }
-    row.push(field); if (row.some(value => value !== '')) rows.push(row);
-    return rows;
-  }
-
   async function importProductsCsv(file) {
-    const rows = parseCsv(await file.text());
-    if (rows.length < 2) throw new Error('ไฟล์ CSV ไม่มีข้อมูลสินค้า');
-    const headers = rows.shift().map(value => value.trim().toLocaleLowerCase('th'));
-    const findIndex = (...names) => headers.findIndex(header => names.some(name => header === name.toLocaleLowerCase('th')));
-    const idx = {
-      name:findIndex('ชื่อสินค้า','name'), code:findIndex('รหัสสินค้า','sku','code'), variant:findIndex('รุ่น','variant'),
-      barcode:findIndex('บาร์โค้ด','barcode'), price:findIndex('ราคาขาย','price'), cost:findIndex('ราคาทุน','cost'), stock:findIndex('คงเหลือ','stock')
-    };
-    if (idx.name < 0) throw new Error('CSV ต้องมีคอลัมน์ ชื่อสินค้า');
-    const grouped = new Map();
-    for (const row of rows) {
-      const name = String(row[idx.name] || '').trim();
-      if (!name) continue;
-      const code = idx.code < 0 ? '' : String(row[idx.code] || '').trim();
-      const key = `${code}::${name}`;
-      if (!grouped.has(key)) grouped.set(key, { id:newId(), code, name, imageUrl:'', imageLocalData:'', imageRemoteUrl:'', minStockAlert:0, active:true, dirty:true, serverSynced:false, categoryIds:[], variants:[] });
-      const product = grouped.get(key);
-      const cost = idx.cost < 0 ? 0 : Number(row[idx.cost] || 0), enteredPrice = idx.price < 0 ? 0 : Number(row[idx.price] || 0), price = enteredPrice > 0 ? enteredPrice : cost, stock = idx.stock < 0 ? 0 : Number(row[idx.stock] || 0);
-      if (!Number.isFinite(price) || price < 0 || !Number.isFinite(cost) || cost < 0 || !Number.isFinite(stock) || stock < 0) throw new Error(`ข้อมูลราคา/ทุน/สต็อกไม่ถูกต้อง: ${name}`);
-      product.variants.push({ id:newId(), name:idx.variant < 0 ? 'ปกติ' : String(row[idx.variant] || 'ปกติ').trim(), barcode:idx.barcode < 0 ? '' : String(row[idx.barcode] || '').trim(), sku:'', price:roundMoney(price), costPrice:cost, openingCostPrice:cost, stock, openingStock:stock, stockSeeded:false, active:true, fractions:[] });
-    }
-    if (!grouped.size) throw new Error('ไม่พบแถวสินค้าที่ถูกต้องในไฟล์');
-    const imported = [...grouped.values()];
+    const { products:imported, missingCostCount, zeroPriceCount } = parseProductCsv(await file.text(), state.products, newId, roundMoney);
     state.products.unshift(...imported);
     bumpDataVersion();
     await saveState({ products:imported, meta:false }); renderProducts(); renderSaleProducts();
     await safeSync();
-    alert(`นำเข้าสินค้าจาก CSV แล้ว ${grouped.size} รายการสินค้า`);
+    alert(`นำเข้าสินค้าจาก CSV แล้ว ${imported.length} รายการสินค้า · ไม่มีทุน ${missingCostCount} รุ่น · ราคาขายเป็น 0 ${zeroPriceCount} รุ่น`);
   }
 
   function exportProductsCsv() {
@@ -427,6 +518,10 @@ export function createProductManagement({
     $('product-column-options').addEventListener('change', event => {
       const columnId = event.target.dataset.productColumn;
       if (!columnId) return;
+      if (event.target.checked === false && visibleColumns.size === 1) {
+        event.target.checked = true;
+        return alert('ต้องแสดงอย่างน้อย 1 คอลัมน์');
+      }
       event.target.checked ? visibleColumns.add(columnId) : visibleColumns.delete(columnId);
       localStorage.setItem(columnStorageKey, [...visibleColumns].join(','));
       renderProducts();

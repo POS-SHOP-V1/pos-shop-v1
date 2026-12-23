@@ -69,7 +69,7 @@ export async function loadLocalState() {
   Object.assign(state, emptyState());
   for (const key of META_KEYS) if (data.meta[key] !== undefined) state[key] = data.meta[key];
   for (const name of Object.keys(TABLES)) state[name] = data[name] || [];
-  state.settings = { preventNegativeStock: false, ...(state.settings || {}) };
+  state.settings = { preventNegativeStock: false, notificationsEnabled: true, soundEnabled: false, ...(state.settings || {}) };
   state.pullCursors ||= {};
   state.cart ||= []; state.heldBills ||= []; state.pendingReturns ||= [];
   bumpDataVersion();
@@ -388,15 +388,24 @@ export async function pruneSyncedBills(days = 30) {
 // สร้าง/แก้ข้อมูลในเครื่อง (คืนแถวที่เปลี่ยนเพื่อให้ผู้เรียกบันทึกเฉพาะแถวนั้น)
 // ---------------------------------------------------------------------------
 export function addProduct({ name, code, barcode = '', price, costPrice, stock, categoryIds = [], variantName = 'ปกติ' }) {
+  const parseAmount = (value, label, fallback = 0) => {
+    if (value == null || String(value).trim() === '') return fallback;
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount < 0) throw new Error(`${label} ต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป`);
+    return amount;
+  };
+  const cost = parseAmount(costPrice, 'ราคาทุน');
+  const salePrice = parseAmount(price, 'ราคาขาย', cost);
+  const openingStock = parseAmount(stock, 'สต็อกเริ่มต้น');
   const product = {
     id: newId(), code: String(code || '').trim(), name: String(name || '').trim(), imageUrl: '', imageLocalData: '', imageRemoteUrl: '', minStockAlert: 0,
     active: true, dirty: true, serverSynced: false, categoryIds: [...new Set(categoryIds)], variants: [{
-      id: newId(), name: variantName, barcode: String(barcode || '').trim(), sku: '', price: roundMoney(Number(price || 0) > 0 ? price : (costPrice || 0)), costPrice: Number(costPrice || 0), openingCostPrice: Number(costPrice || 0),
-      stock: Number(stock || 0), openingStock: Number(stock || 0), stockSeeded: false, active: true, fractions: []
+      id: newId(), name: String(variantName || '').trim(), barcode: String(barcode || '').trim(), sku: '', price: roundMoney(salePrice), costPrice: cost, openingCostPrice: cost,
+      stock: openingStock, openingStock, stockSeeded: false, active: true, fractions: []
     }]
   };
   if (!product.name) throw new Error('กรุณาระบุชื่อสินค้า');
-  if (!(product.variants[0].price >= 0) || !(product.variants[0].costPrice >= 0) || !(product.variants[0].stock >= 0)) throw new Error('ราคาหรือสต็อกไม่ถูกต้อง');
+  if (!product.variants[0].name) throw new Error('กรุณาระบุหน่วย / รุ่นสินค้า');
   state.products.unshift(product);
   bumpDataVersion();
   return product;
@@ -425,25 +434,63 @@ export function addCategory({ name, parentId = null }) {
 }
 
 export function addToCart(variant, product, fraction = null) {
+  const price = Number(fraction?.price ?? variant?.price);
+  const ratio = Number(fraction?.ratio ?? 1);
+  if (!product?.id || !variant?.id || !Number.isFinite(price) || price < 0 || !Number.isFinite(ratio) || ratio <= 0) {
+    throw new Error('ข้อมูลสินค้า ราคา หรือหน่วยย่อยไม่ถูกต้อง');
+  }
   const key = `${variant.id}:${fraction?.id || ''}`;
   const line = state.cart.find(x => x.key === key);
   if (line) line.qty += 1;
-  else state.cart.push({ key, productId: product.id, variantId: variant.id, fractionId: fraction?.id || null, name: product.name, variantName: variant.name, unitName: fraction?.name || variant.name || 'ชิ้น', qty: 1, price: Number(fraction?.price ?? variant.price), costPrice: Number(variant.costPrice || 0), ratio: Number(fraction?.ratio || 1) });
+  else state.cart.push({ key, productId: product.id, variantId: variant.id, fractionId: fraction?.id || null, name: product.name, variantName: variant.name, unitName: fraction?.name || variant.name || 'ชิ้น', qty: 1, price, costPrice: Number(variant.costPrice || 0), ratio });
 }
 
 export function cartTotals(discount = 0) {
-  const subtotal = roundMoney(state.cart.reduce((sum, line) => sum + line.qty * line.price, 0));
-  const discountAmount = Math.min(subtotal, Math.max(0, roundMoney(discount)));
+  const parsedDiscount = Number(discount || 0);
+  if (!Number.isFinite(parsedDiscount) || parsedDiscount < 0) throw new Error('ส่วนลดต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป');
+  for (const line of state.cart) {
+    if (!Number.isFinite(Number(line.qty)) || Number(line.qty) <= 0 || !Number.isFinite(Number(line.price)) || Number(line.price) < 0) {
+      throw new Error(`ข้อมูลจำนวนหรือราคาสินค้าไม่ถูกต้อง: ${line.name || ''}`);
+    }
+  }
+  const rawSubtotal = state.cart.reduce((sum, line) => sum + line.qty * line.price, 0);
+  if (!Number.isFinite(rawSubtotal)) throw new Error('ยอดรวมสินค้าไม่ถูกต้อง');
+  const subtotal = roundMoney(rawSubtotal);
+  const discountAmount = Math.min(subtotal, roundMoney(parsedDiscount));
   return { subtotal, discountAmount, total: roundMoney(subtotal - discountAmount) };
 }
 
 export function applyLocalSale({ billNumber, method, customerId, discount, userId }) {
+  if (!['CASH','TRANSFER','CREDIT'].includes(method)) throw new Error('วิธีชำระเงินไม่ถูกต้อง');
+  if (!state.cart.length) throw new Error('กรุณาเลือกสินค้าก่อน');
+  if (method === 'CREDIT') {
+    const customer = state.customers.find(row => row.id === customerId && row.active !== false);
+    if (!customer) throw new Error('ไม่พบข้อมูลลูกค้าที่พร้อมขายเชื่อ');
+  }
   const totals = cartTotals(discount);
   const items = state.cart.map(line => ({
     product_id: line.productId, variant_id: line.variantId, fraction_id: line.fractionId,
     item_name: [line.name, line.variantName, line.fractionId ? `(${line.unitName})` : ''].filter(Boolean).join(' '),
     quantity: line.qty, unit_price: line.price, returnedQuantity: 0, serverItemId: null
   }));
+  const requiredByVariant = new Map();
+  for (const line of state.cart) {
+    const product = state.products.find(row => row.id === line.productId);
+    const variant = product?.variants.find(row => row.id === line.variantId);
+    if (!product || !variant || product.active === false || variant.active === false) throw new Error(`ไม่พบสินค้าที่พร้อมขาย: ${line.name || ''}`);
+    if (line.fractionId && !variant.fractions?.some(fraction => fraction.id === line.fractionId)) throw new Error(`ไม่พบหน่วยย่อยของสินค้า: ${line.name || ''}`);
+    requiredByVariant.set(variant.id, (requiredByVariant.get(variant.id) || 0) + (line.fractionId ? line.qty / line.ratio : line.qty));
+  }
+  if (state.settings.preventNegativeStock) {
+    for (const [variantId, required] of requiredByVariant) {
+      const variant = state.products.flatMap(product => product.variants || []).find(row => row.id === variantId);
+      if (Number(variant.stock || 0) < required) throw new Error(`สต็อกไม่เพียงพอ: ${variant.name}`);
+    }
+  }
+  if (method === 'CREDIT') {
+    const customer = state.customers.find(row => row.id === customerId);
+    if (Number(customer.debt || 0) + totals.total > Number(customer.creditLimit || 0)) throw new Error('วงเงินเครดิตไม่เพียงพอ');
+  }
   const bill = { id: newId(), billNumber, customerId: customerId || null, method, ...totals, items, createdAt: new Date().toISOString(), syncStatus: 'pending' };
   state.bills.unshift(bill);
   const touchedProducts = new Map();

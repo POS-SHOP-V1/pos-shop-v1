@@ -40,6 +40,14 @@ test('Product table can sort by key fields and customize visible columns', () =>
   }
   assert.match(productFeature, /rows\.sort\(/);
   assert.match(productFeature, /localStorage\.setItem\(columnStorageKey/);
+  assert.match(productFeature, /data-edit-variant=/);
+});
+
+test('Alerts and sound preferences are available and cached for offline use', () => {
+  for (const id of ['notifications-enabled','sound-enabled','sound-test','app-toast']) assert.ok(html.includes(`id="${id}"`), `${id} is available`);
+  assert.match(app, /playSoundEffect\('price'/);
+  assert.match(app, /playSoundEffect\('warning'/);
+  assert.match(worker, /\.\/src\/services\/sound-effects\.js/);
 });
 
 test('Bulk product actions include stock, minimum, category, and discontinuation', () => {

@@ -5,6 +5,6 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/app-contract.test.mjs tests/domain.test.mjs tests/sql-contract.test.mjs && sh tests/run.sh",
-    "check": "node --check src/app.js && node --check src/features/product-management.js && node --check src/features/reports.js && node --check src/core/config.js && node --check src/data/idb.js && node --check src/data/supabase.js && node --check src/data/repository.js && node --check src/services/sync-engine.js && node --check src/services/daily-register.js && node --check service-worker.js && npm test"
+    "check": "node --check src/app.js && node --check src/features/product-management.js && node --check src/features/reports.js && node --check src/core/config.js && node --check src/data/idb.js && node --check src/data/supabase.js && node --check src/data/repository.js && node --check src/services/sync-engine.js && node --check src/services/daily-register.js && node --check src/services/sound-effects.js && node --check service-worker.js && npm test"
   }
 }

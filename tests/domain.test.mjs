@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { addProduct, addCategory, addToCart, cartTotals, applyLocalSale, getState } from '../src/data/repository.js';
+import { parseProductCsv } from '../src/features/product-management.js';
+import { playSoundEffect } from '../src/services/sound-effects.js';
 import { getDailyRegisterId } from '../src/services/daily-register.js';
 
 const state = getState();
@@ -80,4 +82,62 @@ test('Missing sale price defaults to the entered cost price', () => {
   const product = addProduct({ name:'สินค้าไม่มีราคาขาย', code:'TEST-COST', costPrice:17.5, stock:2 });
   assert.equal(product.variants[0].price, 17.5);
   assert.equal(product.variants[0].costPrice, 17.5);
+});
+
+test('Explicit zero prices are preserved and blank CSV prices alone use cost', () => {
+  const rows = parseProductCsv(
+    'name,code,barcode,price,cost,stock\nZero,CSV-ZERO,BC-ZERO,0,17.5,2\nBlank,CSV-BLANK,BC-BLANK,,4,1',
+    state.products,
+    (() => { let id = 0; return () => `csv-${++id}`; })(),
+    value => Math.round(Number(value) * 100) / 100
+  );
+  assert.equal(rows.products[0].variants[0].price, 0);
+  assert.equal(rows.products[1].variants[0].price, 4);
+  assert.equal(rows.zeroPriceCount, 1);
+  const zeroProduct = addProduct({ name:'ขายฟรี', code:'TEST-ZERO-PRICE', price:0, costPrice:3, stock:0 });
+  assert.equal(zeroProduct.variants[0].price, 0);
+});
+
+test('CSV import rejects duplicate identifiers and invalid numeric values before returning rows', () => {
+  const makeIds = (() => { let id = 0; return () => `bad-csv-${++id}`; })();
+  assert.throws(() => parseProductCsv(
+    'name,code,barcode,price,cost,stock\nOne,EXISTING,BC-1,2,1,1',
+    [{ id:'existing', code:'existing', variants:[] }], makeIds, Number
+  ), /รหัสสินค้าซ้ำ/);
+  assert.throws(() => parseProductCsv(
+    'name,code,barcode,price,cost,stock\nOne,CODE-1,BC-1,-1,1,1',
+    [], makeIds, Number
+  ), /ข้อมูลราคา\/ทุน\/สต็อกไม่ถูกต้อง/);
+  assert.throws(() => parseProductCsv(
+    'name,code,barcode,price,cost,stock\nOne,CODE-1,BC-1,1,1,1\nTwo,CODE-2,bc-1,1,1,1',
+    [], makeIds, Number
+  ), /บาร์โค้ดซ้ำ/);
+});
+
+test('Invalid product amounts and cart discounts are rejected without adding products', () => {
+  const before = state.products.length;
+  assert.throws(() => addProduct({ name:'Invalid', code:'TEST-INVALID', price:'NaN', costPrice:2, stock:1 }), /ราคาขาย/);
+  assert.equal(state.products.length, before);
+  assert.throws(() => cartTotals('not-a-number'), /ส่วนลด/);
+});
+
+test('Sale validation blocks combined fractional and whole-unit overselling', () => {
+  state.cart.length = 0;
+  state.settings.preventNegativeStock = true;
+  const product = addProduct({ name:'สต็อกจำกัด', code:'TEST-STOCK-LIMIT', price:10, costPrice:2, stock:1 });
+  const variant = product.variants[0];
+  const fraction = { id:'half-stock', name:'ครึ่งหน่วย', ratio:2, price:6 };
+  variant.fractions.push(fraction);
+  addToCart(variant, product);
+  addToCart(variant, product, fraction);
+  assert.throws(() => applyLocalSale({ billNumber:'TEST-STOCK-LIMIT', method:'CASH', discount:0 }), /สต็อกไม่เพียงพอ/);
+  assert.equal(variant.stock, 1);
+  assert.equal(state.bills.some(bill => bill.billNumber === 'TEST-STOCK-LIMIT'), false);
+  state.settings.preventNegativeStock = false;
+  state.cart.length = 0;
+});
+
+test('Sound effects respect the off switch and unsupported audio devices', () => {
+  assert.equal(playSoundEffect('price', false), false);
+  if (!globalThis.AudioContext && !globalThis.webkitAudioContext) assert.equal(playSoundEffect('price', true), false);
 });

@@ -7,6 +7,7 @@ import { importImages } from './services/image-import.js';
 import { queueList, queueClear, queueAdd, TABLES } from './data/idb.js';
 import { createProductManagement } from './features/product-management.js';
 import { createReportsFeature } from './features/reports.js';
+import { playSoundEffect } from './services/sound-effects.js';
 
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -15,6 +16,19 @@ let activePage = 'sale';
 let activeCategory = null;
 let ownerId = null;
 const debounce = (fn, ms) => { let timer; return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); }; };
+let toastTimer;
+let saleSubmitting = false;
+
+function notify(message, type = 'success') {
+  if (type === 'warning') playSoundEffect('warning', state.settings.soundEnabled);
+  if (!state.settings.notificationsEnabled) return;
+  const toast = $('app-toast');
+  toast.textContent = message;
+  toast.className = `app-toast ${type}`;
+  requestAnimationFrame(() => toast.classList.add('show'));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove('show'), 3200);
+}
 
 function showMessage(message, isError = false) {
   const node = $('auth-message');
@@ -135,7 +149,7 @@ function changeSalePage(delta) {
 }
 
 // ผูกคลิกครั้งเดียวที่กริด (event delegation) แทนการผูกปุ่มทุกใบทุกครั้งที่วาดใหม่
-function handleSaleGridClick(event) {
+async function handleSaleGridClick(event) {
   const fractionButton = event.target.closest('[data-add-fraction]');
   const addButton = fractionButton ? null : event.target.closest('[data-add]');
   const variantId = fractionButton?.dataset.variant || addButton?.dataset.add;
@@ -145,8 +159,14 @@ function handleSaleGridClick(event) {
   if (!entry) return;
   const fraction = fractionButton ? entry.variant.fractions?.find(f => f.id === fractionButton.dataset.addFraction) : null;
   if (fractionButton && !fraction) return;
-  addToCart(entry.variant, entry.product, fraction);
-  saveState(); renderCart(); animateCart();
+  try {
+    addToCart(entry.variant, entry.product, fraction);
+    playSoundEffect('price', state.settings.soundEnabled);
+    await saveState();
+    renderCart(); animateCart();
+  } catch (error) {
+    notify(error.message || String(error), 'warning');
+  }
 }
 
 function renderCart() {
@@ -160,7 +180,7 @@ function renderCart() {
       <div class="stack" style="justify-items:end"><b>${money(line.qty * line.price)}</b><div class="qty"><button data-qty="-1" data-key="${esc(line.key)}">−</button><b>${line.qty}</b><button data-qty="1" data-key="${esc(line.key)}">+</button><button class="btn small danger" data-remove="${esc(line.key)}">×</button></div></div></div>`).join('') : '<div class="empty">ยังไม่มีสินค้าในตะกร้า</div>';
   $('cart-lines').querySelectorAll('[data-qty]').forEach(button => button.addEventListener('click', () => {
     const line = state.cart.find(x => x.key === button.dataset.key);
-    if (line) { line.qty += Number(button.dataset.qty); if (line.qty <= 0) state.cart = state.cart.filter(x => x !== line); saveState(); renderCart(); }
+    if (line) { line.qty += Number(button.dataset.qty); if (line.qty <= 0) state.cart = state.cart.filter(x => x !== line); saveState(); renderCart(); playSoundEffect('price', state.settings.soundEnabled); }
   }));
   $('cart-lines').querySelectorAll('[data-remove]').forEach(button => button.addEventListener('click', () => {
     state.cart = state.cart.filter(x => x.key !== button.dataset.remove); saveState(); renderCart();
@@ -293,6 +313,8 @@ async function payPayable(payableId) {
 
 function renderSettings() {
   $('prevent-negative-stock').checked = !!state.settings.preventNegativeStock;
+  $('notifications-enabled').checked = state.settings.notificationsEnabled !== false;
+  $('sound-enabled').checked = !!state.settings.soundEnabled;
   $('store-name').value = state.storeName || '';
   $('store-address').value = state.storeAddress || '';
   $('promptpay-id').value = state.promptPayId || '';
@@ -509,7 +531,7 @@ async function openBarcodeScanner() {
       found = true;
       const variant = product.variants.find(v => v.barcode === code || v.sku === code) || product.variants.find(v => (v.fractions || []).some(f => f.barcode === code)) || product.variants[0];
       const fraction = variant?.fractions?.find(f => f.barcode === code) || null;
-      if (variant) { addToCart(variant, product, fraction); await saveState(); renderCart(); animateCart(); await close(); showCart(true); }
+      if (variant) { addToCart(variant, product, fraction); await saveState(); renderCart(); animateCart(); playSoundEffect('price', state.settings.soundEnabled); await close(); showCart(true); }
     }, () => {});
   } catch (error) {
     await close(); alert(`เปิดกล้องไม่สำเร็จ: ${error.message || error}`);
@@ -604,34 +626,56 @@ window.print();
 }
 
 async function submitSale() {
-  if (!state.cart.length) return alert('กรุณาเลือกสินค้าก่อน');
-  if (state.settings.preventNegativeStock) {
+  if (saleSubmitting) return;
+  saleSubmitting = true;
+  $('sale-submit').disabled = true;
+  try {
+    if (!state.cart.length) return alert('กรุณาเลือกสินค้าก่อน');
+    const requiredByVariant = new Map();
     for (const line of state.cart) {
-      const variant = state.products.find(p => p.id === line.productId)?.variants.find(v => v.id === line.variantId);
-      const required = line.fractionId ? line.qty / line.ratio : line.qty;
-      if (variant && Number(variant.stock || 0) < required) return alert(`สต็อกไม่เพียงพอ: ${line.name} (คงเหลือ ${variant.stock})`);
+      if (!Number.isFinite(Number(line.qty)) || Number(line.qty) <= 0 || !Number.isFinite(Number(line.ratio)) || Number(line.ratio) <= 0) {
+        return notify(`จำนวนหรือหน่วยสินค้าไม่ถูกต้อง: ${line.name}`, 'warning');
+      }
+      requiredByVariant.set(line.variantId, (requiredByVariant.get(line.variantId) || 0) + (line.fractionId ? line.qty / line.ratio : line.qty));
     }
+    if (state.settings.preventNegativeStock) {
+      for (const [variantId, required] of requiredByVariant) {
+        const product = state.products.find(p => p.variants.some(v => v.id === variantId));
+        const variant = product?.variants.find(v => v.id === variantId);
+        if (!variant) return notify('ไม่พบข้อมูลสต็อกสินค้ารายการนี้', 'warning');
+        if (Number(variant.stock || 0) < required) return notify(`สต็อกไม่เพียงพอ: ${product.name} (คงเหลือ ${variant.stock})`, 'warning');
+      }
+    }
+    const method = $('pay-method').value;
+    const customerId = $('sale-customer').value || null;
+    if (method === 'CREDIT' && !customerId) return notify('การขายเชื่อต้องเลือกลูกค้า', 'warning');
+    const discount = $('cart-discount').value;
+    const totals = cartTotals(discount);
+    if (method === 'CREDIT') {
+      const customer = state.customers.find(c => c.id === customerId && c.active !== false);
+      if (!customer) return notify('ไม่พบข้อมูลลูกค้าที่เลือก', 'warning');
+      if (Number(customer.debt || 0) + totals.total > Number(customer.creditLimit || 0)) return notify('วงเงินเครดิตไม่เพียงพอ', 'warning');
+    }
+    const receivedAmount = Number($('cash-received').value || 0);
+    if (method === 'CASH' && (!Number.isFinite(receivedAmount) || receivedAmount < totals.total)) return notify('จำนวนเงินที่รับมายังไม่ครบ', 'warning');
+    const billNumber = `S-${todayKey().replaceAll('-','')}-${getDeviceId().slice(0,8)}-${Date.now().toString(36)}`;
+    const { bill, rpcArgs, products, customers } = applyLocalSale({ billNumber, method, customerId, discount, userId:ownerId });
+    await enqueueOperation({ type:'sale', billNumber, args:rpcArgs });
+    await saveState({ bills:[bill], products, customers });
+    renderCart(); renderSaleProducts(); showCart(false);
+    if (method === 'CREDIT') updateCustomerSelect();
+    $('sale-note').textContent = 'บันทึกในเครื่องแล้ว กำลังส่งข้อมูลขึ้นเซิร์ฟเวอร์';
+    await safeSync();
+    const status = await syncStatus();
+    $('sale-note').textContent = status.failed ? `บันทึกในเครื่องแล้ว · ซิงก์ไม่สำเร็จ ${status.failed} รายการ` : status.pending ? `บันทึกในเครื่องแล้ว · รอซิงก์ ${status.pending} รายการ` : 'บันทึกและซิงก์เรียบร้อย';
+    $('cash-received').value = '';
+    notify(status.failed ? 'บันทึกการขายแล้ว แต่มีรายการซิงก์ไม่สำเร็จ' : 'บันทึกการขายเรียบร้อย');
+    playSoundEffect('success', state.settings.soundEnabled);
+    printReceipt(bill, receivedAmount);
+  } finally {
+    saleSubmitting = false;
+    $('sale-submit').disabled = false;
   }
-  const method = $('pay-method').value;
-  const customerId = $('sale-customer').value || null;
-  if (method === 'CREDIT' && !customerId) return alert('การขายเชื่อต้องเลือกลูกค้า');
-  const discount = Number($('cart-discount').value || 0);
-  const totals = cartTotals(discount);
-  if (method === 'CREDIT') { const customer = state.customers.find(c => c.id === customerId); if (customer && Number(customer.debt || 0) + totals.total > Number(customer.creditLimit || 0)) return alert('วงเงินเครดิตไม่เพียงพอ'); }
-  if (method === 'CASH' && Number($('cash-received').value || 0) < totals.total) return alert('จำนวนเงินที่รับมายังไม่ครบ');
-  const receivedAmount = Number($('cash-received').value || 0);
-  const billNumber = `S-${todayKey().replaceAll('-','')}-${getDeviceId().slice(0,8)}-${Date.now().toString(36)}`;
-  const { bill, rpcArgs, products, customers } = applyLocalSale({ billNumber, method, customerId, discount, userId:ownerId });
-  await enqueueOperation({ type:'sale', billNumber, args:rpcArgs });
-  await saveState({ bills:[bill], products, customers });
-  renderCart(); renderSaleProducts(); showCart(false);
-  if (method === 'CREDIT') updateCustomerSelect();
-  $('sale-note').textContent = 'บันทึกในเครื่องแล้ว กำลังส่งข้อมูลขึ้นเซิร์ฟเวอร์';
-  await safeSync();
-  const status = await syncStatus();
-  $('sale-note').textContent = status.failed ? `บันทึกในเครื่องแล้ว · ซิงก์ไม่สำเร็จ ${status.failed} รายการ` : status.pending ? `บันทึกในเครื่องแล้ว · รอซิงก์ ${status.pending} รายการ` : 'บันทึกและซิงก์เรียบร้อย';
-  $('cash-received').value = '';
-  printReceipt(bill, receivedAmount);
 }
 
 async function receiveCustomerPayment(customerId) {
@@ -786,7 +830,24 @@ async function init() {
   $('backup-data').onclick = () => downloadBackup().catch(error => alert(error.message || String(error)));
   $('restore-data').onclick = () => $('restore-file').click();
   $('restore-file').onchange = async event => { const file=event.target.files?.[0]; if (!file) return; try { await restoreBackup(file); } catch(error) { alert(error.message || String(error)); } event.target.value=''; };
-  $('prevent-negative-stock').onchange = async () => { state.settings.preventNegativeStock = $('prevent-negative-stock').checked; await saveState(); };
+  $('prevent-negative-stock').onchange = async () => {
+    const previous = !$('prevent-negative-stock').checked;
+    state.settings.preventNegativeStock = $('prevent-negative-stock').checked;
+    try { await saveState(); } catch (error) { state.settings.preventNegativeStock = previous; renderSettings(); alert(error.message || String(error)); }
+  };
+  $('notifications-enabled').onchange = async () => {
+    const previous = state.settings.notificationsEnabled !== false;
+    state.settings.notificationsEnabled = $('notifications-enabled').checked;
+    try { await saveState(); } catch (error) { state.settings.notificationsEnabled = previous; renderSettings(); alert(error.message || String(error)); }
+  };
+  $('sound-enabled').onchange = async () => {
+    const previous = !!state.settings.soundEnabled;
+    state.settings.soundEnabled = $('sound-enabled').checked;
+    try { await saveState(); } catch (error) { state.settings.soundEnabled = previous; renderSettings(); alert(error.message || String(error)); }
+  };
+  $('sound-test').onclick = () => {
+    if (!playSoundEffect('success', state.settings.soundEnabled)) notify('เปิดเสียงก่อนทดลอง หรืออุปกรณ์นี้ไม่รองรับเสียง', 'warning');
+  };
   $('save-store').onclick = async () => { state.storeName=$('store-name').value.trim(); state.storeAddress=$('store-address').value.trim(); state.promptPayId=$('promptpay-id').value.trim(); await saveState(); $('store-label').textContent=state.storeName || 'ระบบขายสินค้า'; alert('บันทึกข้อมูลร้านแล้ว'); };
   $('cash-entry-add').onclick = () => addCashEntry();
   $('sync-now').onclick = async () => { const status = await syncStatus(); if (status.failed) await openSyncFailureManager(); else { await safeSync(); await refreshFromServer({ throttleMs:0 }); } };
