@@ -5,7 +5,10 @@ let client = null;
 
 export async function saveSupabaseConfig(url, key) {
   const config = { url: String(url || '').trim().replace(/\/$/, ''), key: String(key || '').trim() };
-  if (!/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(config.url)) throw new Error('Supabase URL ไม่ถูกต้อง');
+  let parsedUrl;
+  try { parsedUrl = new URL(config.url); }
+  catch { throw new Error('Supabase URL ไม่ถูกต้อง'); }
+  if (parsedUrl.protocol !== 'https:' || !parsedUrl.hostname) throw new Error('Supabase URL ไม่ถูกต้อง');
   if (config.key.length < 20) throw new Error('Supabase anon/publishable key ไม่ถูกต้อง');
   await stateSet(CONFIG_KEY, config);
   client = null;

@@ -957,6 +957,7 @@ function printReceipt(bill, received = 0) {
 window.addEventListener('afterprint', cleanup, { once: true });
 setTimeout(() => { if ($('receipt-print')) cleanup(); }, 15000);
 window.print();
+}
 
 async function submitSale() {
   if (!state.cart.length) return alert('กรุณาเลือกสินค้าก่อน');

@@ -9,6 +9,7 @@ export const TABLES = {
 
 let dbPromise;
 let queueClockReady = false;
+let queueClockPromise = null;
 let lastQueueTime = 0;
 export function openDatabase() {
   if (dbPromise) return dbPromise;
@@ -118,9 +119,15 @@ export async function idbWrite(ops) {
 export async function queueAdd(operation) {
   const db = await openDatabase();
   if (!queueClockReady) {
-    const existing = await queueList();
-    lastQueueTime = Math.max(0, ...existing.map(row => Number(row.createdAt || 0)));
-    queueClockReady = true;
+    if (!queueClockPromise) {
+      queueClockPromise = queueList()
+        .then(existing => {
+          lastQueueTime = Math.max(0, ...existing.map(row => Number(row.createdAt || 0)));
+          queueClockReady = true;
+        })
+        .finally(() => { queueClockPromise = null; });
+    }
+    await queueClockPromise;
   }
   lastQueueTime = Math.max(Date.now(), lastQueueTime + 1);
   const item = { ...operation, id: operation.id || crypto.randomUUID(), status: 'pending', tries: 0, createdAt: lastQueueTime };

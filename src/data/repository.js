@@ -2,6 +2,7 @@ import { newId, roundMoney } from '../core/config.js';
 import { TABLES, stateGet, stateDelete, readAllLocal, idbWrite, queueList } from './idb.js';
 import { getSupabase } from './supabase.js';
 
+const roundStock = n => Math.round((Number(n) || 0) * 10000) / 10000;
 const LEGACY_STATE_KEY = 'app-state-v1';
 
 // ค่าเล็ก ๆ ที่เก็บรวมใน store "meta" (ตะกร้า, ตั้งค่า, เคอร์เซอร์การดึงข้อมูล ฯลฯ)
@@ -449,7 +450,7 @@ export function applyLocalSale({ billNumber, method, customerId, discount, userI
   for (const line of state.cart) {
     const product = state.products.find(p => p.id === line.productId);
     const variant = product?.variants.find(v => v.id === line.variantId);
-    if (variant) { variant.stock = Number(variant.stock || 0) - (line.fractionId ? line.qty / line.ratio : line.qty); touchedProducts.set(product.id, product); }
+    if (variant) { variant.stock = roundStock(Number(variant.stock || 0) - (line.fractionId ? line.qty / line.ratio : line.qty)); touchedProducts.set(product.id, product); }
   }
   const touchedCustomers = [];
   if (method === 'CREDIT' && customerId) {

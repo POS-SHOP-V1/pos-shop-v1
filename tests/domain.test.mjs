@@ -64,6 +64,17 @@ test('Fraction sale converts the sold fraction to base-stock quantity', () => {
   assert.equal(rpcArgs.p_items[0].fraction_id, 'fraction-1');
 });
 
+test('Fraction sale rounds remaining stock to four decimal places', () => {
+  state.cart.length = 0;
+  const product = addProduct({ name:'แบ่งสามส่วน', code:'TEST-FRACTION-ROUND', price:40, costPrice:20, stock:5 });
+  const variant = product.variants[0];
+  const fraction = { id:'fraction-third', name:'หนึ่งในสาม', ratio:3, price:15 };
+  variant.fractions.push(fraction);
+  addToCart(variant, product, fraction);
+  applyLocalSale({ billNumber:'TEST-BILL-ROUND', method:'CASH', customerId:null, discount:0, userId:'owner-id' });
+  assert.equal(variant.stock, 4.6667);
+});
+
 test('Missing sale price defaults to the entered cost price', () => {
   const product = addProduct({ name:'สินค้าไม่มีราคาขาย', code:'TEST-COST', costPrice:17.5, stock:2 });
   assert.equal(product.variants[0].price, 17.5);
