@@ -14,10 +14,20 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;'
 const state = getState();
 let activePage = 'sale';
 let activeCategory = null;
+let activeSaleGroupId = null;
 let ownerId = null;
 const debounce = (fn, ms) => { let timer; return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); }; };
 let toastTimer;
 let saleSubmitting = false;
+
+const GROUP_STORAGE_KEY = 'smart-pos-product-groups';
+function getProductGroups() {
+  try { return JSON.parse(localStorage.getItem(GROUP_STORAGE_KEY) || '[]'); }
+  catch { return []; }
+}
+function saveProductGroups(groups) {
+  localStorage.setItem(GROUP_STORAGE_KEY, JSON.stringify(groups));
+}
 
 function notify(message, type = 'success') {
   if (type === 'warning') playSoundEffect('warning', state.settings.soundEnabled);
@@ -82,16 +92,21 @@ function renderCategories() {
 
 function selectCategory(id) {
   activeCategory = id || null;
+  activeSaleGroupId = null;
   salePage = 1;
   renderCategories(); renderSaleProducts();
 }
 
-// ---- หน้าขาย: ดัชนีค้นหา + แสดงทีละหน้า ----
-// สร้างข้อความค้นหา (ตัวพิมพ์เล็ก) ของทุกรุ่นสินค้าไว้ล่วงหน้าครั้งเดียว แล้วสร้างใหม่เฉพาะตอนข้อมูลสินค้าเปลี่ยน
-// (ตัวนับ getDataVersion) แทนการวนทุกสินค้าและแปลงตัวพิมพ์ทุกฟิลด์ทุกครั้งที่พิมพ์/กด
-const SALE_PAGE_SIZE = 48;
+// ---- หน้าขาย: ดัชนีค้นหา + แสดงทีละหน้า (เลือกได้ 50,100,200,500,1000,ทั้งหมด) + การ์ดกลุ่มสินค้า ----
 let salePage = 1;
 const saleIndex = { version: -1, rows: [], byVariant: new Map() };
+
+function getSalePageSize(total) {
+  const el = $('sale-page-size');
+  const val = el ? el.value : '50';
+  if (val === 'all') return Math.max(1, total);
+  return Math.max(1, Number(val) || 50);
+}
 
 function buildSaleIndex() {
   const rows = [], byVariant = new Map();
@@ -110,11 +125,27 @@ function buildSaleIndex() {
 
 function ensureSaleIndex() { if (saleIndex.version !== getDataVersion()) buildSaleIndex(); }
 
+function saleGroupCardHtml(group, count, minPrice, maxPrice, coverUrl) {
+  const priceLabel = minPrice === maxPrice ? money(minPrice) : `${money(minPrice)} - ${money(maxPrice)}`;
+  return `
+    <div class="product-card group-card">
+      <button class="product-main" data-open-group="${esc(group.id)}" style="display:block;width:100%;padding:0;text-align:left;background:transparent;color:inherit">
+        ${coverUrl ? `<img src="${esc(coverUrl)}" alt="${esc(group.name)}" loading="lazy" decoding="async">` : '<div style="height:105px;display:grid;place-items:center;background:#dbeafe;font-size:34px">🗂️</div>'}
+        <div class="pbody">
+          <div class="pname">${esc(group.name)}</div>
+          <div class="group-badge">กลุ่มสินค้า · ${count} รายการ</div>
+          <div class="price">${priceLabel}</div>
+        </div>
+      </button>
+    </div>`;
+}
+
 function saleCardHtml({ product, variant }) {
+  const img = product.imageLocalData || product.imageUrl || product.imageRemoteUrl;
   return `
     <div class="product-card">
       <button class="product-main" data-add="${esc(variant.id)}" style="display:block;width:100%;padding:0;text-align:left;background:transparent;color:inherit">
-        ${product.imageUrl ? `<img src="${esc(product.imageUrl)}" alt="${esc(product.name)}" loading="lazy" decoding="async">` : '<div style="height:105px;display:grid;place-items:center;background:#eff6ff;font-size:30px">📦</div>'}
+        ${img ? `<img src="${esc(img)}" alt="${esc(product.name)}" loading="lazy" decoding="async">` : '<div style="height:105px;display:grid;place-items:center;background:#eff6ff;font-size:30px">📦</div>'}
         <div class="pbody"><div class="pname">${esc(product.name)}${variant.name && variant.name !== 'ปกติ' ? ` · ${esc(variant.name)}` : ''}</div><div class="price">${money(variant.price)}</div><div class="stock">คงเหลือ ${Number(variant.stock || 0).toLocaleString('th-TH')}</div></div>
       </button>
       ${(variant.fractions || []).length ? `<div style="padding:0 8px 8px;display:grid;gap:5px">${variant.fractions.map(f => `<button class="chip" data-add-fraction="${esc(f.id)}" data-variant="${esc(variant.id)}">✂ ${esc(f.name)} · ${money(f.price)}</button>`).join('')}</div>` : ''}
@@ -123,23 +154,77 @@ function saleCardHtml({ product, variant }) {
 
 function renderSaleProducts() {
   ensureSaleIndex();
-  const tokens = $('sale-search').value.trim().toLocaleLowerCase('th').split(/\s+/).filter(Boolean);
+  const rawQuery = $('sale-search').value.trim();
+  const tokens = rawQuery.toLocaleLowerCase('th').split(/\s+/).filter(Boolean);
   let categorySet = null;
   if (activeCategory) {
     categorySet = new Set([activeCategory]);
     for (const c of state.categories) if (c.parentId === activeCategory) categorySet.add(c.id);
   }
-  const filtered = saleIndex.rows.filter(({ product, text }) =>
-    (!categorySet || (product.categoryIds || []).some(id => categorySet.has(id))) && tokens.every(token => text.includes(token)));
-  const pageCount = Math.max(1, Math.ceil(filtered.length / SALE_PAGE_SIZE));
+  const groups = getProductGroups();
+  const groupBanner = $('sale-group-banner');
+  const groupNameEl = $('sale-group-name');
+
+  let displayItems = [];
+  if (activeSaleGroupId) {
+    const grp = groups.find(g => g.id === activeSaleGroupId);
+    if (!grp) {
+      activeSaleGroupId = null;
+      if (groupBanner) groupBanner.classList.add('hidden');
+    } else {
+      if (groupBanner) groupBanner.classList.remove('hidden');
+      if (groupNameEl) groupNameEl.textContent = grp.name;
+      const memberIds = new Set(grp.productIds || []);
+      displayItems = saleIndex.rows
+        .filter(({ product, text }) => memberIds.has(product.id) && tokens.every(token => text.includes(token)))
+        .map(entry => ({ kind: 'product', entry }));
+    }
+  }
+
+  if (!activeSaleGroupId) {
+    if (groupBanner) groupBanner.classList.add('hidden');
+    const filtered = saleIndex.rows.filter(({ product, text }) =>
+      (!categorySet || (product.categoryIds || []).some(id => categorySet.has(id))) && tokens.every(token => text.includes(token)));
+
+    if (!tokens.length && groups.length) {
+      const groupedProductIds = new Set();
+      for (const grp of groups) {
+        const members = filtered.filter(({ product }) => (grp.productIds || []).includes(product.id));
+        if (members.length > 0) {
+          for (const m of members) groupedProductIds.add(m.product.id);
+          const prices = members.map(m => Number(m.variant.price || 0));
+          const minPrice = Math.min(...prices);
+          const maxPrice = Math.max(...prices);
+          const cover = grp.imageUrl || members[0].product.imageLocalData || members[0].product.imageUrl || members[0].product.imageRemoteUrl || '';
+          displayItems.push({ kind: 'group', group: grp, count: members.length, minPrice, maxPrice, cover });
+        }
+      }
+      for (const entry of filtered) {
+        if (!groupedProductIds.has(entry.product.id)) {
+          displayItems.push({ kind: 'product', entry });
+        }
+      }
+    } else {
+      displayItems = filtered.map(entry => ({ kind: 'product', entry }));
+    }
+  }
+
+  const pageSize = getSalePageSize(displayItems.length);
+  const pageCount = Math.max(1, Math.ceil(displayItems.length / pageSize));
   salePage = Math.min(Math.max(1, salePage), pageCount);
-  const first = (salePage - 1) * SALE_PAGE_SIZE;
-  const visible = filtered.slice(first, first + SALE_PAGE_SIZE);
-  $('sale-products').innerHTML = visible.length ? visible.map(saleCardHtml).join('') : '<div class="empty" style="grid-column:1/-1">ไม่พบสินค้า</div>';
-  $('sale-page-label').textContent = `แสดง ${filtered.length ? first + 1 : 0}-${first + visible.length} จาก ${filtered.length.toLocaleString('th-TH')} รายการ · หน้า ${salePage}/${pageCount}`;
+  const first = (salePage - 1) * pageSize;
+  const visible = displayItems.slice(first, first + pageSize);
+
+  $('sale-products').innerHTML = visible.length
+    ? visible.map(item => item.kind === 'group'
+        ? saleGroupCardHtml(item.group, item.count, item.minPrice, item.maxPrice, item.cover)
+        : saleCardHtml(item.entry)).join('')
+    : '<div class="empty" style="grid-column:1/-1">ไม่พบสินค้า</div>';
+
+  $('sale-page-label').textContent = `แสดง ${displayItems.length ? first + 1 : 0}-${first + visible.length} จาก ${displayItems.length.toLocaleString('th-TH')} รายการ · หน้า ${salePage}/${pageCount}`;
   $('sale-page-prev').disabled = salePage <= 1;
   $('sale-page-next').disabled = salePage >= pageCount;
-  $('sale-pager').classList.toggle('hidden', filtered.length <= SALE_PAGE_SIZE);
+  $('sale-pager').classList.toggle('hidden', displayItems.length <= pageSize);
 }
 
 function changeSalePage(delta) {
@@ -148,8 +233,14 @@ function changeSalePage(delta) {
   $('sale-products').scrollIntoView({ block: 'start', behavior: 'smooth' });
 }
 
-// ผูกคลิกครั้งเดียวที่กริด (event delegation) แทนการผูกปุ่มทุกใบทุกครั้งที่วาดใหม่
 async function handleSaleGridClick(event) {
+  const groupButton = event.target.closest('[data-open-group]');
+  if (groupButton) {
+    activeSaleGroupId = groupButton.dataset.openGroup;
+    salePage = 1;
+    renderSaleProducts();
+    return;
+  }
   const fractionButton = event.target.closest('[data-add-fraction]');
   const addButton = fractionButton ? null : event.target.closest('[data-add]');
   const variantId = fractionButton?.dataset.variant || addButton?.dataset.add;
@@ -335,6 +426,52 @@ function renderSettings() {
   $('device-info').textContent = `รหัสอุปกรณ์: ${getDeviceId()} · SMART-POS ${APP_VERSION}`;
 }
 
+async function factoryResetKeepOwner() {
+  const input = prompt('คำเตือน: การคืนค่าเริ่มต้นจะลบข้อมูลทั้งหมดในเครื่อง (สินค้า, หมวดหมู่, กลุ่มสินค้า, ลูกค้า, ผู้จำหน่าย, บิล, ประวัติการขาย, รายการเงินสด และคิวซิงก์)\n\nระบบจะคงไว้เฉพาะบัญชีเจ้าของร้านเท่านั้น\nพิมพ์คำว่า RESET เพื่อยืนยัน:');
+  if (!input || input.trim().toUpperCase() !== 'RESET') return;
+
+  const preservedOwnerId = state.ownerId;
+  const preservedOwnerName = state.ownerName || '';
+
+  state.products = [];
+  state.categories = [];
+  state.customers = [];
+  state.suppliers = [];
+  state.bills = [];
+  state.salesHistory = [];
+  state.cashEntries = [];
+  state.purchaseHistory = [];
+  state.payables = [];
+  state.cart = [];
+  state.heldBills = [];
+  state.pendingReturns = [];
+  state.pullCursors = {};
+  state.reportCache = null;
+
+  state.ownerId = preservedOwnerId;
+  state.ownerName = preservedOwnerName;
+
+  activeCategory = null;
+  activeSaleGroupId = null;
+  salePage = 1;
+  localStorage.removeItem(GROUP_STORAGE_KEY);
+  await queueClear();
+  bumpDataVersion();
+  await saveState({
+    products: true, categories: true, customers: true, suppliers: true,
+    bills: true, salesHistory: true, cashEntries: true, purchaseHistory: true, payables: true
+  });
+  updateCustomerSelect();
+  renderCategories();
+  renderSaleProducts();
+  productManagement.renderProducts();
+  renderCustomers();
+  renderSettings();
+  renderCart();
+  refreshReportsIfVisible();
+  notify('คืนค่าเริ่มต้นเรียบร้อยแล้ว (เหลือไว้เฉพาะบัญชีเจ้าของร้าน)');
+}
+
 function modalForm(title, fields, onSave) {
   const root = $('modal-root');
   root.innerHTML = `<div class="modal"><form class="modal-box stack" id="data-form"><div class="row between"><h2 style="margin:0;font-size:18px">${esc(title)}</h2><button type="button" class="btn small" id="modal-close">ปิด</button></div>${fields}<div id="form-error" class="notice error hidden"></div><button class="btn primary" type="submit">บันทึก</button></form></div>`;
@@ -436,7 +573,6 @@ async function openSyncFailureManager() {
   });
 }
 
-// ส่งรายการที่ค้างขึ้นเซิร์ฟเวอร์ (ไม่ดึงข้อมูลหลักซ้ำ: สต็อก/หนี้/ต้นทุนในเครื่องคำนวณไว้แล้วตอนบันทึก)
 async function safeSync() {
   try {
     if (!navigator.onLine) return;
@@ -454,7 +590,6 @@ async function safeSync() {
   }
 }
 
-// ดึงเฉพาะข้อมูลที่เปลี่ยนจากเครื่องอื่น (ครั้งแรกบนเครื่องใหม่จะดึงทั้งหมด) เรียกถี่ ๆ ได้เพราะมีตัวหน่วงเวลา
 let lastRefreshAt = 0;
 async function refreshFromServer({ force = false, throttleMs = 60000 } = {}) {
   if (!navigator.onLine) return false;
@@ -478,7 +613,7 @@ async function refreshFromServer({ force = false, throttleMs = 60000 } = {}) {
 }
 
 async function downloadBackup() {
-  const payload = { format:'SMART-POS-BACKUP', version:100, exportedAt:new Date().toISOString(), state:structuredClone(state), queue:await queueList() };
+  const payload = { format:'SMART-POS-BACKUP', version:100, exportedAt:new Date().toISOString(), state:structuredClone(state), productGroups:getProductGroups(), queue:await queueList() };
   const blob = new Blob([JSON.stringify(payload,null,2)], {type:'application/json'});
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a'); link.href=url; link.download=`SMART-POS-backup-${todayKey()}.json`; link.click();
@@ -500,6 +635,7 @@ async function restoreBackup(file) {
   for (const name of Object.keys(TABLES)) state[name] ||= [];
   state.cart ||= []; state.heldBills ||= []; state.pendingReturns ||= [];
   state.pullCursors = {}; state.reportCache = null;
+  if (Array.isArray(backup.productGroups)) saveProductGroups(backup.productGroups);
   bumpDataVersion();
   await queueClear();
   for (const operation of (backup.queue || [])) await queueAdd({ ...operation, id:undefined, status:'pending', tries:0, createdAt:Date.now() });
@@ -537,8 +673,6 @@ async function openBarcodeScanner() {
     await close(); alert(`เปิดกล้องไม่สำเร็จ: ${error.message || error}`);
   }
 }
-
-
 
 async function startApp() {
   const client = await getSupabase();
@@ -581,7 +715,6 @@ async function startApp() {
   }
   $('auth-screen').classList.add('hidden'); $('app-shell').classList.remove('hidden');
   $('store-label').textContent = state.storeName || state.ownerName || 'ระบบขายสินค้า';
-  // แสดงข้อมูลในเครื่องทันที แล้วค่อยดึงส่วนที่เปลี่ยนจากเซิร์ฟเวอร์ (ไม่ต้องรอ)
   updateCustomerSelect(); renderCategories(); renderSaleProducts(); renderCart(); renderSettings();
   if (!offlineMode) {
     if (!state.products.length) $('sale-note').textContent = 'กำลังโหลดสินค้าครั้งแรก...';
@@ -620,9 +753,9 @@ function printReceipt(bill, received = 0) {
   const change = bill.method === 'CASH' ? Math.max(0, Number(received || 0) - bill.total) : 0;
   root.innerHTML = `<div id="receipt-print" class="hidden"><h2>${esc(state.storeName || 'SMART-POS')}</h2><div style="text-align:center;font-size:11px">${esc(state.storeAddress || '')}</div><div class="rline"><span>เลขที่</span><b>${esc(bill.billNumber)}</b></div><div class="rline"><span>วันที่</span><b>${new Date(bill.createdAt).toLocaleString('th-TH')}</b></div>${lines}<div class="rline"><span>รวม</span><b>${money(bill.subtotal)}</b></div><div class="rline"><span>ส่วนลด</span><b>${money(bill.discountAmount)}</b></div><div class="rline"><strong>ยอดสุทธิ</strong><strong>${money(bill.total)}</strong></div><div class="rline"><span>ชำระโดย</span><b>${methodLabel}</b></div>${bill.method === 'CASH' ? `<div class="rline"><span>รับเงิน</span><b>${money(received)}</b></div><div class="rline"><span>เงินทอน</span><b>${money(change)}</b></div>` : ''}${bill.method === 'TRANSFER' && state.promptPayId ? `<div class="rcenter">PromptPay: ${esc(state.promptPayId)}</div>` : ''}<div class="rcenter">ขอบคุณที่ใช้บริการ</div></div>`;
   const cleanup = () => { root.innerHTML = ''; };
-window.addEventListener('afterprint', cleanup, { once: true });
-setTimeout(() => { if ($('receipt-print')) cleanup(); }, 15000);
-window.print();
+  window.addEventListener('afterprint', cleanup, { once: true });
+  setTimeout(() => { if ($('receipt-print')) cleanup(); }, 15000);
+  window.print();
 }
 
 async function submitSale() {
@@ -733,7 +866,6 @@ async function returnBill(billId) {
     await saveState({ products:[...touchedProducts.values()], salesHistory:[bill] });
     reportsFeature.renderHistory(); renderSaleProducts();
     await safeSync();
-    // บิลเชื่อ: เซิร์ฟเวอร์ลดหนี้ลูกค้าให้ ดึงเฉพาะลูกค้าที่เปลี่ยนมาอัปเดต
     if (bill.payment_method === 'CREDIT') await refreshFromServer({ throttleMs:0 });
     refreshReportsIfVisible();
     alert('บันทึกรายการคืนสินค้าแล้ว รายการจะซิงก์ไปยัง Supabase');
@@ -760,7 +892,8 @@ const productManagement = createProductManagement({
     $, esc, money, newId, roundMoney, debounce, state, addProduct, addCategory,
     saveState, bumpDataVersion, enqueueOperation, listQueuedOperations,
     removeQueuedOperation, safeSync, refreshFromServer, renderCategories,
-    renderSettings, renderSaleProducts, modalForm, getVariantRows
+    renderSettings, renderSaleProducts, modalForm, getVariantRows,
+    getProductGroups, saveProductGroups
 });
 const reportsFeature = createReportsFeature({
   $, esc, money, todayKey, state, queueList, saveState, getSupabase,
@@ -786,6 +919,9 @@ async function init() {
   $('sign-out').onclick = async () => { await signOut(); location.reload(); };
   document.querySelectorAll('.nav-btn').forEach(button => button.addEventListener('click', () => openPage(button.dataset.page)));
   $('sale-search').addEventListener('input', debounce(() => { salePage = 1; renderSaleProducts(); }, 200));
+  if ($('sale-page-size')) $('sale-page-size').onchange = () => { salePage = 1; renderSaleProducts(); };
+  if ($('sale-group-back')) $('sale-group-back').onclick = () => { activeSaleGroupId = null; salePage = 1; renderSaleProducts(); };
+  if ($('factory-reset')) $('factory-reset').onclick = () => factoryResetKeepOwner().catch(error => alert(error.message || String(error)));
   $('sale-products').addEventListener('click', handleSaleGridClick);
   $('sale-categories').addEventListener('click', event => { const button = event.target.closest('[data-category]'); if (button) selectCategory(button.dataset.category); });
   $('sale-page-prev').onclick = () => changeSalePage(-1);
