@@ -262,9 +262,44 @@ function initBulk() {
   document.querySelectorAll('[data-bulk]').forEach(button => button.onclick = () => openBulk(button.dataset.bulk).catch(error => alert(error.message || String(error))));
 }
 
+function renderProductFilterOptions() {
+  const groupFilter = $('product-group-filter');
+  const categoryFilter = $('product-category-filter');
+  const groupValue = groupFilter.value;
+  const categoryValue = categoryFilter.value;
+  const groups = state.categories.filter(category => !category.parentId);
+  groupFilter.innerHTML = '<option value="">ทุกกลุ่ม</option>' + groups.map(category =>
+    `<option value="${esc(category.id)}">${esc(category.name)}</option>`
+  ).join('');
+  categoryFilter.innerHTML = '<option value="">ทุกหมวดหมู่</option>' + state.categories.map(category =>
+    `<option value="${esc(category.id)}">${esc(categoryLabel(category))}</option>`
+  ).join('');
+  groupFilter.value = groups.some(category => category.id === groupValue) ? groupValue : '';
+  categoryFilter.value = state.categories.some(category => category.id === categoryValue) ? categoryValue : '';
+}
+
+function isMissingPrice(value) {
+  const text = String(value ?? '').trim();
+  return !text || !Number.isFinite(Number(text)) || Number(text) <= 0;
+}
+
 function renderProducts() {
+  renderProductFilterOptions();
   const query = ($('product-filter').value || '').trim().toLocaleLowerCase('th');
-  const rows = getVariantRows().filter(({product,variant}) => !query || [product.name,product.code,variant.barcode,variant.sku].some(x => String(x || '').toLocaleLowerCase('th').includes(query)));
+  const groupId = $('product-group-filter').value;
+  const categoryId = $('product-category-filter').value;
+  const priceFilter = $('product-price-filter').value;
+  const costFilter = $('product-cost-filter').value;
+  const imageFilter = $('product-image-filter').value;
+  const groupCategoryIds = groupId ? new Set([groupId, ...state.categories.filter(category => category.parentId === groupId).map(category => category.id)]) : null;
+  const rows = getVariantRows().filter(({product,variant}) =>
+    (!query || [product.name,product.code,variant.barcode,variant.sku].some(x => String(x || '').toLocaleLowerCase('th').includes(query))) &&
+    (!groupCategoryIds || (product.categoryIds || []).some(id => groupCategoryIds.has(id))) &&
+    (!categoryId || (product.categoryIds || []).includes(categoryId)) &&
+    (priceFilter !== 'missing' || isMissingPrice(variant.price)) &&
+    (costFilter !== 'missing' || isMissingPrice(variant.costPrice)) &&
+    (!imageFilter || (imageFilter === 'has-image' ? !!String(product.imageUrl || '').trim() : !String(product.imageUrl || '').trim()))
+  );
   const pageSize = Number($('product-page-size').value || 25);
   const pageCount = Math.max(1,Math.ceil(rows.length / pageSize));
   productPage = Math.min(productPage,pageCount);
@@ -272,6 +307,7 @@ function renderProducts() {
   $('product-table').innerHTML = visible.map(({product,variant}) => `<tr><td><input type="checkbox" data-pick="${esc(product.id)}" ${picked.has(product.id) ? 'checked' : ''} style="width:22px;height:22px"></td><td><b>${esc(product.name)}</b><div class="muted">${esc(variant.name)}${productMeta(product, variant)}</div></td><td>${esc(product.code || variant.sku || variant.barcode || '-')}</td><td>${money(variant.price)}</td><td>${Number(variant.stock || 0).toLocaleString('th-TH')}</td><td><div class="row"><button class="btn small" data-edit-product="${esc(product.id)}">แก้ไข</button><button class="btn small" data-adjust-stock="${esc(variant.id)}">ปรับสต็อก</button><button class="btn small danger" data-delete-product="${esc(product.id)}">ปิดใช้</button></div></td></tr>`).join('') || '<tr><td colspan="6" class="empty">ไม่มีสินค้า</td></tr>';
   pageIds = visible.map(row => row.product.id); filteredIds = rows.map(row => row.product.id);
   updateBulkBar();
+  $('product-filter-clear').disabled = !query && !groupId && !categoryId && !priceFilter && !costFilter && !imageFilter;
   $('product-page-label').textContent = `แสดง ${rows.length ? (productPage-1)*pageSize+1 : 0}-${Math.min(productPage*pageSize,rows.length)} จาก ${rows.length} รุ่นสินค้า · หน้า ${productPage}/${pageCount}`;
   $('product-page-prev').disabled = productPage <= 1;
   $('product-page-next').disabled = productPage >= pageCount;
@@ -1091,6 +1127,15 @@ async function init() {
   $('sales-history').addEventListener('click', event => { const button = event.target.closest('[data-return-bill]'); if (button && !button.disabled) returnBill(button.dataset.returnBill); });
   $('history-more').onclick = () => loadMoreHistory().catch(error => alert(error.message || String(error)));
   $('product-filter').addEventListener('input', debounce(() => { productPage = 1; renderProducts(); }, 250));
+  ['product-group-filter','product-category-filter','product-price-filter','product-cost-filter','product-image-filter'].forEach(id => {
+    $(id).addEventListener('change', () => { productPage = 1; renderProducts(); });
+  });
+  $('product-filter-clear').addEventListener('click', () => {
+    $('product-filter').value = '';
+    ['product-group-filter','product-category-filter','product-price-filter','product-cost-filter','product-image-filter'].forEach(id => { $(id).value = ''; });
+    productPage = 1;
+    renderProducts();
+  });
   $('product-page-size').addEventListener('change', () => { productPage = 1; renderProducts(); });
   $('product-page-prev').onclick = () => { productPage = Math.max(1,productPage-1); renderProducts(); };
   $('product-page-next').onclick = () => { productPage++; renderProducts(); };
