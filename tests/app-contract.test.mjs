@@ -19,7 +19,8 @@ test('Every static app element referenced by app.js exists in index.html', () =>
     'modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done','bulk-page',
     'edit-fraction-enabled','edit-fraction-fields','edit-add-subunit','edit-calculate-price','edit-product-cost','edit-product-margin','edit-product-price',
     'add-fraction-enabled','add-fraction-fields','add-subunit','add-calculate-price','add-product-cost','add-product-margin','add-product-price',
-    'health-close','health-rescan','health-repair','health-result-list'
+    'health-close','health-rescan','health-repair','health-result-list','health-filter',
+    'health-select-duplicates','health-delete-selected','health-clear-selection'
   ]);
   const missing = [...new Set(refs)].filter(id => !ids.has(id) && !dynamic.has(id));
   assert.deepEqual(missing, []);
@@ -81,6 +82,10 @@ test('Product health check offers targeted repairs and editable findings', () =>
   assert.match(productFeature, /repairProductWhitespace\(state\.products\)/);
   assert.match(productFeature, /addMissingVariant/);
   assert.match(productFeature, /data-health-delete=/);
+  assert.match(productFeature, /id="health-filter"/);
+  assert.match(productFeature, /id="health-select-duplicates"/);
+  assert.match(productFeature, /id="health-delete-selected"/);
+  assert.match(productFeature, /deleteProductsPermanently\(\[\.\.\.selectedDuplicateProducts\]\)/);
   assert.match(productFeature, /type === 'product-code-duplicate'/);
   assert.match(productFeature, /p_kind:'product-permanent'/);
 });

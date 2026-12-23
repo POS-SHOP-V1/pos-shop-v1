@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { addProduct, addCategory, addToCart, cartTotals, applyLocalSale, getState, calculateSellingPrice } from '../src/data/repository.js';
-import { parseProductCsv, inspectProductHealth, repairProductWhitespace } from '../src/features/product-management.js';
+import { parseProductCsv, inspectProductHealth, duplicateProductIds, repairProductWhitespace } from '../src/features/product-management.js';
 import { playSoundEffect } from '../src/services/sound-effects.js';
 import { getDailyRegisterId } from '../src/services/daily-register.js';
 
@@ -136,6 +136,16 @@ test('Selling price calculator and fractional product creation validate their va
     assert.equal(product.variants[0].fractions[0].name, 'Pack');
     assert.equal(product.code, ' CODE ');
     assert.equal(product.dirty, true);
+  });
+
+  test('Bulk duplicate selection deduplicates product IDs and ignores non-duplicate findings', () => {
+    assert.deepEqual(duplicateProductIds([
+      { type:'product-code-duplicate', productId:'p1' },
+      { type:'barcode-duplicate', productId:'p1' },
+      { type:'fraction-name-duplicate', productId:'p2' },
+      { type:'variant-price', productId:'p3' },
+      { type:'barcode-duplicate', productId:'' }
+    ]), ['p1','p2']);
   });
   assert.equal(product.variants[0].fractions[0].name, 'แพ็ก');
   assert.equal(product.variants[0].fractions[0].ratio, 12);

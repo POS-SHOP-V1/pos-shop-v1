@@ -171,6 +171,12 @@ export function inspectProductHealth(products = []) {
   return findings;
 }
 
+export function duplicateProductIds(findings = []) {
+  return [...new Set(findings
+    .filter(finding => finding?.type?.endsWith('-duplicate') && finding.productId)
+    .map(finding => finding.productId))];
+}
+
 export function repairProductWhitespace(products = []) {
   const touched = [];
   let repaired = 0;
@@ -564,42 +570,61 @@ export function createProductManagement({
     });
   }
 
-  async function deleteProductPermanently(productId) {
-    const index = state.products.findIndex(item => item.id === productId);
-    if (index < 0) return;
-    const product = state.products[index];
-    if (!confirm(`ลบสินค้า "${product.name || 'ไม่มีชื่อ'}" ออกจากเครื่องและฐานข้อมูลจริงหรือไม่? การลบย้อนกลับไม่ได้ แต่ประวัติการขาย/รับสินค้าจะยังคงอยู่`)) return;
+  async function deleteProductsPermanently(productIds) {
+    const ids = [...new Set(productIds)];
+    const products = state.products.filter(product => ids.includes(product.id));
+    if (!products.length) return;
+    const names = products.map(product => product.name || 'ไม่มีชื่อ');
+    const confirmation = products.length === 1
+      ? `ลบสินค้า "${names[0]}" ออกจากเครื่องและฐานข้อมูลจริงหรือไม่?`
+      : `ลบสินค้าซ้ำ ${products.length} รายการออกจากเครื่องและฐานข้อมูลจริงหรือไม่?`;
+    if (!confirm(`${confirmation} การลบย้อนกลับไม่ได้ แต่ประวัติการขาย/รับสินค้าจะยังคงอยู่`)) return;
 
-    const operation = await enqueueOperation({
-      type:'delete-entity',
-      args:{ p_kind:'product-permanent', p_id:product.id, p_note:'ลบสินค้าจริงจากระบบตรวจสุขภาพข้อมูล' }
-    });
-    state.products.splice(index, 1);
+    const operations = [];
     try {
-      await saveState({ del:{ products:[product.id] }, meta:false });
+      for (const product of products) {
+        operations.push(await enqueueOperation({
+          type:'delete-entity',
+          args:{ p_kind:'product-permanent', p_id:product.id, p_note:'ลบสินค้าจริงจากระบบตรวจสุขภาพข้อมูล' }
+        }));
+      }
     } catch (error) {
-      state.products.splice(index, 0, product);
-      await removeQueuedOperation(operation.id);
+      await Promise.all(operations.map(operation => removeQueuedOperation(operation.id)));
       throw error;
     }
 
-    picked.delete(product.id);
+    const previousProducts = state.products;
+    const removedIds = new Set(products.map(product => product.id));
+    state.products = previousProducts.filter(product => !removedIds.has(product.id));
+    try {
+      await saveState({ del:{ products:products.map(product => product.id) }, meta:false });
+    } catch (error) {
+      state.products = previousProducts;
+      await Promise.all(operations.map(operation => removeQueuedOperation(operation.id)));
+      throw error;
+    }
+
+    for (const product of products) picked.delete(product.id);
     bumpDataVersion();
     renderProducts();
     renderSaleProducts();
     await safeSync();
     showProductHealth();
 
-    const queued = (await listQueuedOperations()).find(item => item.id === operation.id);
-    if (queued?.status === 'failed') alert(`ลบสินค้าออกจากเครื่องแล้ว แต่ฐานข้อมูลปฏิเสธการลบ: ${queued.lastError || 'กรุณาตรวจสอบรายการซิงก์ที่ผิดพลาด'}`);
-    else if (queued) alert('ลบสินค้าออกจากเครื่องแล้ว รอซิงก์เพื่อลบออกจากฐานข้อมูลจริง');
-    else alert('ลบสินค้าออกจากเครื่องและฐานข้อมูลจริงแล้ว');
+    const queue = await listQueuedOperations();
+    const remaining = operations.map(operation => queue.find(item => item.id === operation.id)).filter(Boolean);
+    const failed = remaining.filter(operation => operation.status === 'failed');
+    const pending = remaining.filter(operation => operation.status !== 'failed');
+    if (failed.length) alert(`ลบสินค้าออกจากเครื่องแล้ว แต่ฐานข้อมูลปฏิเสธการลบ ${failed.length} รายการ: ${failed[0].lastError || 'กรุณาตรวจสอบรายการซิงก์ที่ผิดพลาด'}`);
+    else if (pending.length) alert(`ลบสินค้าออกจากเครื่องแล้ว ${products.length} รายการ รอซิงก์เพื่อลบออกจากฐานข้อมูลจริง`);
+    else alert(`ลบสินค้าออกจากเครื่องและฐานข้อมูลจริงแล้ว ${products.length} รายการ`);
   }
 
   function showProductHealth() {
     const findings = inspectProductHealth(state.products);
+    const selectedDuplicateProducts = new Set();
     const root = $('modal-root');
-    root.innerHTML = `<div class="modal"><div class="modal-box stack"><div class="row between"><h2 style="margin:0;font-size:18px">ตรวจสุขภาพข้อมูลสินค้า</h2><button class="btn small" id="health-close" type="button">ปิด</button></div><div class="notice">${findings.length ? `พบปัญหา ${findings.length.toLocaleString('th-TH')} รายการ` : 'ไม่พบปัญหาข้อมูลสินค้า'}</div><div class="row" style="flex-wrap:wrap"><button class="btn" id="health-repair" type="button">ซ่อมช่องว่างชื่อสินค้า/หน่วย</button><button class="btn" id="health-rescan" type="button">ตรวจซ้ำ</button></div><div id="health-result-list" class="stack" style="overflow:auto;max-height:55vh"></div></div></div>`;
+    root.innerHTML = `<div class="modal"><div class="modal-box stack"><div class="row between"><h2 style="margin:0;font-size:18px">ตรวจสุขภาพข้อมูลสินค้า</h2><button class="btn small" id="health-close" type="button">ปิด</button></div><div class="notice">${findings.length ? `พบปัญหา ${findings.length.toLocaleString('th-TH')} รายการ` : 'ไม่พบปัญหาข้อมูลสินค้า'}</div><div class="row" style="flex-wrap:wrap"><button class="btn" id="health-repair" type="button">ซ่อมช่องว่างชื่อสินค้า/หน่วย</button><button class="btn" id="health-rescan" type="button">ตรวจซ้ำ</button></div><div class="row" style="flex-wrap:wrap"><label class="stack">แสดงผล<select class="field" id="health-filter"><option value="all">ปัญหาทั้งหมด</option><option value="duplicates">เฉพาะสินค้าซ้ำ</option></select></label><button class="btn" id="health-select-duplicates" type="button">เลือกสินค้าซ้ำทั้งหมด</button><button class="btn danger" id="health-delete-selected" type="button" disabled>ลบสินค้าที่เลือก (0)</button><button class="btn" id="health-clear-selection" type="button">ล้างที่เลือก</button></div><div id="health-result-list" class="stack" style="overflow:auto;max-height:55vh"></div></div></div>`;
     $('health-close').onclick = () => { root.innerHTML = ''; };
     $('health-rescan').onclick = showProductHealth;
     $('health-repair').onclick = async () => {
@@ -613,22 +638,49 @@ export function createProductManagement({
       } catch (error) { alert(error.message || String(error)); }
     };
     const list = $('health-result-list');
-    list.innerHTML = findings.map((finding, index) => {
-      const editable = Boolean(finding.productId && (finding.variantId || finding.type === 'variants' || finding.type === 'product-code-duplicate'));
-      const label = finding.type === 'variants' ? 'เพิ่มรุ่น' : finding.type === 'variant-stock' ? 'ปรับสต็อก' : 'แก้ไข';
-      const deletable = Boolean(finding.productId);
-      return `<div class="card row between" style="gap:10px;padding:10px"><span class="grow"><b>${esc(finding.productName)}</b><span class="muted"> · ${esc(finding.detail)}</span></span><div class="row"><button class="btn small" type="button" data-health-edit="${index}" ${editable ? '' : 'disabled'}>${editable ? label : 'แก้ไขไม่ได้'}</button><button class="btn small danger" type="button" data-health-delete="${index}" ${deletable ? '' : 'disabled'}>ลบสินค้าจริง</button></div></div>`;
-    }).join('');
-    list.querySelectorAll('[data-health-edit]').forEach(button => button.addEventListener('click', () => {
-      const finding = findings[Number(button.dataset.healthEdit)];
-      if (finding.type === 'variants') addMissingVariant(finding.productId);
-      else if (finding.type === 'variant-stock') adjustStock(finding.variantId).catch(error => alert(error.message || String(error)));
-      else editProduct(finding.productId, finding.variantId, finding.fractionId);
-    }));
-    list.querySelectorAll('[data-health-delete]').forEach(button => button.addEventListener('click', () => {
-      const finding = findings[Number(button.dataset.healthDelete)];
-      deleteProductPermanently(finding.productId).catch(error => alert(error.message || String(error)));
-    }));
+    const isDuplicate = finding => finding.type.endsWith('-duplicate');
+    const renderFindings = () => {
+      const duplicatesOnly = $('health-filter').value === 'duplicates';
+      const visible = findings.map((finding, index) => ({ finding, index }))
+        .filter(({ finding }) => !duplicatesOnly || isDuplicate(finding));
+      list.innerHTML = visible.map(({ finding, index }) => {
+        const duplicate = isDuplicate(finding) && Boolean(finding.productId);
+        const editable = Boolean(finding.productId && (finding.variantId || finding.type === 'variants' || finding.type === 'product-code-duplicate'));
+        const label = finding.type === 'variants' ? 'เพิ่มรุ่น' : finding.type === 'variant-stock' ? 'ปรับสต็อก' : 'แก้ไข';
+        const deletable = Boolean(finding.productId);
+        return `<div class="card row between" style="gap:10px;padding:10px">${duplicate ? `<label class="row"><input type="checkbox" data-health-select-product="${esc(finding.productId)}" ${selectedDuplicateProducts.has(finding.productId) ? 'checked' : ''}><span>เลือก</span></label>` : ''}<span class="grow"><b>${esc(finding.productName)}</b><span class="muted"> · ${esc(finding.detail)}</span></span><div class="row"><button class="btn small" type="button" data-health-edit="${index}" ${editable ? '' : 'disabled'}>${editable ? label : 'แก้ไขไม่ได้'}</button><button class="btn small danger" type="button" data-health-delete="${index}" ${deletable ? '' : 'disabled'}>ลบสินค้าจริง</button></div></div>`;
+      }).join('') || '<div class="empty">ไม่พบปัญหาตามตัวกรอง</div>';
+      $('health-delete-selected').disabled = selectedDuplicateProducts.size === 0;
+      $('health-delete-selected').textContent = `ลบสินค้าที่เลือก (${selectedDuplicateProducts.size})`;
+      list.querySelectorAll('[data-health-select-product]').forEach(checkbox => checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selectedDuplicateProducts.add(checkbox.dataset.healthSelectProduct);
+        else selectedDuplicateProducts.delete(checkbox.dataset.healthSelectProduct);
+        renderFindings();
+      }));
+      list.querySelectorAll('[data-health-edit]').forEach(button => button.addEventListener('click', () => {
+        const finding = findings[Number(button.dataset.healthEdit)];
+        if (finding.type === 'variants') addMissingVariant(finding.productId);
+        else if (finding.type === 'variant-stock') adjustStock(finding.variantId).catch(error => alert(error.message || String(error)));
+        else editProduct(finding.productId, finding.variantId, finding.fractionId);
+      }));
+      list.querySelectorAll('[data-health-delete]').forEach(button => button.addEventListener('click', () => {
+        const finding = findings[Number(button.dataset.healthDelete)];
+        deleteProductsPermanently([finding.productId]).catch(error => alert(error.message || String(error)));
+      }));
+    };
+    $('health-filter').addEventListener('change', renderFindings);
+    $('health-select-duplicates').onclick = () => {
+      for (const productId of duplicateProductIds(findings)) selectedDuplicateProducts.add(productId);
+      renderFindings();
+    };
+    $('health-clear-selection').onclick = () => {
+      selectedDuplicateProducts.clear();
+      renderFindings();
+    };
+    $('health-delete-selected').onclick = () => {
+      deleteProductsPermanently([...selectedDuplicateProducts]).catch(error => alert(error.message || String(error)));
+    };
+    renderFindings();
   }
 
   function editProduct(id, variantId, fractionId = '') {
