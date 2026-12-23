@@ -1,3 +1,5 @@
+import { findDuplicateGroups, deactivateDuplicates, inspectProductQuality, severityOf, TYPE_LABELS, findingsToCsv, splitExistingNames, normalizeName } from './product-health.js';
+
 const PRODUCT_COLUMNS = [
   { id:'name', label:'สินค้า' },
   { id:'code', label:'รหัส' },
@@ -37,7 +39,8 @@ export function parseProductCsv(text, existingProducts, makeId, roundMoneyValue)
   const findIndex = (...names) => headers.findIndex(header => names.some(name => header === name.toLocaleLowerCase('th')));
   const idx = {
     name:findIndex('ชื่อสินค้า','name'), code:findIndex('รหัสสินค้า','sku','code'), variant:findIndex('รุ่น','variant'),
-    barcode:findIndex('บาร์โค้ด','barcode'), price:findIndex('ราคาขาย','price'), cost:findIndex('ราคาทุน','cost'), stock:findIndex('คงเหลือ','stock')
+    barcode:findIndex('บาร์โค้ด','barcode'), price:findIndex('ราคาขาย','price'), cost:findIndex('ราคาทุน','cost'), stock:findIndex('คงเหลือ','stock'),
+    category:findIndex('หมวดหมู่','category'), minimum:findIndex('สต็อกขั้นต่ำ','minimum'), status:findIndex('สถานะ','status')
   };
   if (idx.name < 0) throw new Error('CSV ต้องมีคอลัมน์ ชื่อสินค้า');
   const grouped = new Map();
@@ -60,6 +63,14 @@ export function parseProductCsv(text, existingProducts, makeId, roundMoneyValue)
     }
     if (!grouped.has(key)) grouped.set(key, { id:makeId(), code, name, imageUrl:'', imageLocalData:'', imageRemoteUrl:'', minStockAlert:0, active:true, dirty:true, serverSynced:false, categoryIds:[], variants:[] });
     const product = grouped.get(key);
+    const cell = column => column < 0 ? '' : String(row[column] || '').trim();
+    if (cell(idx.category)) product.categoryName = cell(idx.category);
+    if (cell(idx.minimum)) {
+      const minimum = Number(cell(idx.minimum));
+      if (!Number.isFinite(minimum) || minimum < 0) throw new Error(`สต็อกขั้นต่ำไม่ถูกต้อง: ${name}`);
+      product.minStockAlert = minimum;
+    }
+    if (['เลิกขาย','ระงับการขาย','inactive'].includes(cell(idx.status).toLocaleLowerCase('th'))) product.active = false;
     const costText = idx.cost < 0 ? '' : String(row[idx.cost] || '').trim();
     const priceText = idx.price < 0 ? '' : String(row[idx.price] || '').trim();
     const stockText = idx.stock < 0 ? '' : String(row[idx.stock] || '').trim();
@@ -596,12 +607,44 @@ export function createProductManagement({
     else alert('ลบสินค้าออกจากเครื่องและฐานข้อมูลจริงแล้ว');
   }
 
-  function showProductHealth() {
-    const findings = inspectProductHealth(state.products);
+  let healthFilter = '';
+  const HEALTH_LIMIT = 100;
+
+  async function deactivateGroups(selections) {
+    const changed = selections.flatMap(({ group, keeperId }) => deactivateDuplicates(group, keeperId));
+    if (!changed.length) return;
+    bumpDataVersion();
+    await saveState({ products:changed, meta:false });
+    renderProducts(); renderSaleProducts();
+    await safeSync();
+    showProductHealth();
+    alert(`ปิดขายสินค้าซ้ำแล้ว ${changed.length} รายการ (เปิดคืนได้ที่ตัวกรองสถานะ "เลิกขาย")`);
+  }
+
+  function duplicateGroupHtml(group, index) {
+    const rows = group.products.map(product => {
+      const variants = (product.variants || []).filter(v => v.active !== false)
+        .map(v => `${esc(v.name)} · ขาย ${money(v.price)} · ทุน ${money(v.costPrice)} · เหลือ ${Number(v.stock || 0).toLocaleString('th-TH')}${v.barcode ? ` · ${esc(v.barcode)}` : ''}`).join('<br>');
+      return `<label class="row" style="align-items:flex-start"><input type="radio" name="keep-${index}" value="${esc(product.id)}" ${product.id === group.keeperId ? 'checked' : ''}><span class="grow"><b>${esc(product.name)}</b> <span class="muted">${esc(product.code || '')}</span><div class="muted" style="font-size:12px">${variants}</div></span></label>`;
+    }).join('');
+    return `<div class="card stack" style="padding:10px"><div class="row between"><span class="status-pill" style="${group.safe ? '' : 'background:#fef3c7;color:#92400e'}">${group.safe ? 'ข้อมูลเหมือนกัน' : 'ข้อมูลต่างกัน ต้องตรวจ'}</span><button class="btn small primary" type="button" data-health-merge="${index}">เก็บตัวที่เลือก ปิดตัวอื่น</button></div>${rows}</div>`;
+  }
+
+  async function showProductHealth() {
+    const findings = [...inspectProductHealth(state.products), ...inspectProductQuality(state.products)];
+    const groups = findDuplicateGroups(state.products);
+    const safeGroups = groups.filter(group => group.safe);
+    const counts = findings.reduce((map, f) => map.set(f.type, (map.get(f.type) || 0) + 1), new Map());
+    if (healthFilter && !counts.has(healthFilter)) healthFilter = '';
+    const errors = findings.filter(f => severityOf(f.type) === 'error').length;
+    const failedSync = (await listQueuedOperations()).filter(item => item.status === 'failed').length;
+    const chips = [['', `ทั้งหมด (${findings.length})`], ...[...counts].map(([type, count]) => [type, `${TYPE_LABELS[type] || 'ข้อมูลไม่ครบ/ผิดรูปแบบ: ' + type} (${count})`])]
+      .map(([type, label]) => `<button type="button" class="chip ${healthFilter === type ? 'active' : ''}" data-health-filter="${type}">${esc(label)}</button>`).join('');
+
     const root = $('modal-root');
-    root.innerHTML = `<div class="modal"><div class="modal-box stack"><div class="row between"><h2 style="margin:0;font-size:18px">ตรวจสุขภาพข้อมูลสินค้า</h2><button class="btn small" id="health-close" type="button">ปิด</button></div><div class="notice">${findings.length ? `พบปัญหา ${findings.length.toLocaleString('th-TH')} รายการ` : 'ไม่พบปัญหาข้อมูลสินค้า'}</div><div class="row" style="flex-wrap:wrap"><button class="btn" id="health-repair" type="button">ซ่อมช่องว่างชื่อสินค้า/หน่วย</button><button class="btn" id="health-rescan" type="button">ตรวจซ้ำ</button></div><div id="health-result-list" class="stack" style="overflow:auto;max-height:55vh"></div></div></div>`;
+    root.innerHTML = `<div class="modal"><div class="modal-box stack" style="width:min(720px,100%)"><div class="row between"><h2 style="margin:0;font-size:18px">ตรวจสุขภาพข้อมูลสินค้า</h2><button class="btn small" id="health-close" type="button">ปิด</button></div><div class="notice">${findings.length ? `ผิดพลาด ${errors.toLocaleString('th-TH')} · ควรตรวจ ${(findings.length - errors).toLocaleString('th-TH')} · กลุ่มชื่อซ้ำ ${groups.length.toLocaleString('th-TH')}` : 'ไม่พบปัญหาข้อมูลสินค้า'}</div>${failedSync ? `<div class="notice error">มีรายการซิงก์ไม่สำเร็จ ${failedSync} รายการ ฐานข้อมูลอาจไม่ตรงกับเครื่องนี้ (กดปุ่ม "ซิงก์" เพื่อดูรายละเอียด)</div>` : ''}<div class="row" style="flex-wrap:wrap"><button class="btn" id="health-repair" type="button">ซ่อมช่องว่างชื่อสินค้า/หน่วย</button><button class="btn" id="health-merge-safe" type="button" ${safeGroups.length ? '' : 'disabled'}>ปิดตัวซ้ำที่เหมือนกัน (${safeGroups.length} กลุ่ม)</button><button class="btn" id="health-export" type="button" ${findings.length ? '' : 'disabled'}>ส่งออกรายงาน CSV</button><button class="btn" id="health-rescan" type="button">ตรวจซ้ำ</button></div><div class="category-strip" style="flex-shrink:0">${chips}</div><div id="health-result-list" class="stack" style="overflow:auto;max-height:50vh"></div></div></div>`;
     $('health-close').onclick = () => { root.innerHTML = ''; };
-    $('health-rescan').onclick = showProductHealth;
+    $('health-rescan').onclick = () => showProductHealth();
     $('health-repair').onclick = async () => {
       try {
         const { touched, repaired } = repairProductWhitespace(state.products);
@@ -612,21 +655,43 @@ export function createProductManagement({
         showProductHealth();
       } catch (error) { alert(error.message || String(error)); }
     };
+    $('health-merge-safe').onclick = () => {
+      if (!confirm(`ปิดขายตัวซ้ำใน ${safeGroups.length} กลุ่มที่ข้อมูลเหมือนกัน โดยเก็บไว้กลุ่มละ 1 รายการ?`)) return;
+      deactivateGroups(safeGroups.map(group => ({ group, keeperId:group.keeperId }))).catch(error => alert(error.message || String(error)));
+    };
+    $('health-export').onclick = () => {
+      const url = URL.createObjectURL(new Blob([findingsToCsv(findings)], {type:'text/csv;charset=utf-8'}));
+      const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'SMART-POS-health-report.csv'; anchor.click(); URL.revokeObjectURL(url);
+    };
+    root.querySelectorAll('[data-health-filter]').forEach(button => button.addEventListener('click', () => { healthFilter = button.dataset.healthFilter; showProductHealth(); }));
+
     const list = $('health-result-list');
-    list.innerHTML = findings.map((finding, index) => {
+    const more = total => total > HEALTH_LIMIT ? `<div class="muted">แสดง ${HEALTH_LIMIT} จาก ${total.toLocaleString('th-TH')} รายการ ส่งออก CSV เพื่อดูทั้งหมด</div>` : '';
+    if (healthFilter === 'product-name-duplicate') {
+      list.innerHTML = groups.slice(0, HEALTH_LIMIT).map(duplicateGroupHtml).join('') + more(groups.length);
+      list.querySelectorAll('[data-health-merge]').forEach(button => button.addEventListener('click', () => {
+        const index = Number(button.dataset.healthMerge), group = groups[index];
+        const keeperId = list.querySelector(`input[name="keep-${index}"]:checked`)?.value;
+        const stocked = group.products.some(p => p.id !== keeperId && (p.variants || []).some(v => Number(v.stock) > 0));
+        if (!confirm(`ปิดขายสินค้าอื่นในกลุ่มนี้?${group.safe ? '' : '\nข้อมูลในกลุ่มนี้ต่างกัน รุ่น/ราคา/บาร์โค้ดของตัวที่ปิดจะใช้ขายไม่ได้'}${stocked ? '\nสต็อกของตัวที่ปิดจะไม่ถูกย้าย กรุณาตรวจนับและปรับสต็อกตัวที่เก็บไว้' : ''}`)) return;
+        deactivateGroups([{ group, keeperId }]).catch(error => alert(error.message || String(error)));
+      }));
+      return;
+    }
+    const shown = findings.filter(f => !healthFilter || f.type === healthFilter);
+    list.innerHTML = shown.slice(0, HEALTH_LIMIT).map((finding, index) => {
       const editable = Boolean(finding.productId && (finding.variantId || finding.type === 'variants' || finding.type === 'product-code-duplicate'));
       const label = finding.type === 'variants' ? 'เพิ่มรุ่น' : finding.type === 'variant-stock' ? 'ปรับสต็อก' : 'แก้ไข';
-      const deletable = Boolean(finding.productId);
-      return `<div class="card row between" style="gap:10px;padding:10px"><span class="grow"><b>${esc(finding.productName)}</b><span class="muted"> · ${esc(finding.detail)}</span></span><div class="row"><button class="btn small" type="button" data-health-edit="${index}" ${editable ? '' : 'disabled'}>${editable ? label : 'แก้ไขไม่ได้'}</button><button class="btn small danger" type="button" data-health-delete="${index}" ${deletable ? '' : 'disabled'}>ลบสินค้าจริง</button></div></div>`;
-    }).join('');
+      return `<div class="card row between" style="gap:10px;padding:10px"><span class="grow"><b>${esc(finding.productName)}</b><span class="muted"> · ${esc(finding.detail)}</span></span><div class="row"><button class="btn small" type="button" data-health-edit="${index}" ${editable ? '' : 'disabled'}>${editable ? label : 'แก้ไขไม่ได้'}</button><button class="btn small danger" type="button" data-health-delete="${index}" ${finding.productId ? '' : 'disabled'}>ลบสินค้าจริง</button></div></div>`;
+    }).join('') + more(shown.length);
     list.querySelectorAll('[data-health-edit]').forEach(button => button.addEventListener('click', () => {
-      const finding = findings[Number(button.dataset.healthEdit)];
+      const finding = shown[Number(button.dataset.healthEdit)];
       if (finding.type === 'variants') addMissingVariant(finding.productId);
       else if (finding.type === 'variant-stock') adjustStock(finding.variantId).catch(error => alert(error.message || String(error)));
       else editProduct(finding.productId, finding.variantId, finding.fractionId);
     }));
     list.querySelectorAll('[data-health-delete]').forEach(button => button.addEventListener('click', () => {
-      const finding = findings[Number(button.dataset.healthDelete)];
+      const finding = shown[Number(button.dataset.healthDelete)];
       deleteProductPermanently(finding.productId).catch(error => alert(error.message || String(error)));
     }));
   }
@@ -772,10 +837,24 @@ export function createProductManagement({
   }
 
   async function importProductsCsv(file) {
-    const { products:imported, missingCostCount, zeroPriceCount } = parseProductCsv(await file.text(), state.products, newId, roundMoney);
+    const parsed = parseProductCsv(await file.text(), state.products, newId, roundMoney);
+    const { missingCostCount, zeroPriceCount } = parsed;
+    const { fresh:imported, repeated } = splitExistingNames(parsed.products, state.products);
+    if (repeated.length && !confirm(`มี ${repeated.length} สินค้าที่ชื่อซ้ำกับในระบบ กด "ตกลง" เพื่อข้ามรายการซ้ำและนำเข้า ${imported.length} รายการ หรือ "ยกเลิก" เพื่อไม่นำเข้าเลย`)) return;
+    if (!imported.length) return alert('ไม่มีสินค้าใหม่ให้นำเข้า (ชื่อซ้ำกับในระบบทั้งหมด)');
+    // จับคู่ชื่อหมวดหมู่กับที่มีอยู่ ถ้ายังไม่มีให้สร้างใหม่
+    const newCategories = [];
+    for (const product of imported) {
+      const name = product.categoryName;
+      delete product.categoryName;
+      if (!name) continue;
+      let category = state.categories.find(item => normalizeName(item.name) === normalizeName(name));
+      if (!category) { category = addCategory({ name }); newCategories.push(category); }
+      product.categoryIds = [category.id];
+    }
     state.products.unshift(...imported);
     bumpDataVersion();
-    await saveState({ products:imported, meta:false }); renderProducts(); renderSaleProducts();
+    await saveState({ products:imported, categories:newCategories, meta:false }); renderCategories(); renderSettings(); renderProducts(); renderSaleProducts();
     await safeSync();
     alert(`นำเข้าสินค้าจาก CSV แล้ว ${imported.length} รายการสินค้า · ไม่มีทุน ${missingCostCount} รุ่น · ราคาขายเป็น 0 ${zeroPriceCount} รุ่น`);
   }

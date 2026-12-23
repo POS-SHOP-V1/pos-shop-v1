@@ -19,7 +19,7 @@ test('Every static app element referenced by app.js exists in index.html', () =>
     'modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done','bulk-page',
     'edit-fraction-enabled','edit-fraction-fields','edit-add-subunit','edit-calculate-price','edit-product-cost','edit-product-margin','edit-product-price',
     'add-fraction-enabled','add-fraction-fields','add-subunit','add-calculate-price','add-product-cost','add-product-margin','add-product-price',
-    'health-close','health-rescan','health-repair','health-result-list'
+    'health-close','health-rescan','health-repair','health-result-list','health-merge-safe','health-export'
   ]);
   const missing = [...new Set(refs)].filter(id => !ids.has(id) && !dynamic.has(id));
   assert.deepEqual(missing, []);

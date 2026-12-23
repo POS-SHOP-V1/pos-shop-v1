@@ -97,46 +97,6 @@ test('Selling price calculator and fractional product creation validate their va
     fractions:[{ name:'แพ็ก', ratio:12, price:12, barcode:'TEST-FRACTION-BARCODE' }]
   });
 
-  test('Product health inspection finds invalid values and duplicate identifiers', () => {
-    const findings = inspectProductHealth([
-      {
-        id:'health-1', name:'สินค้า A', code:'DUP',
-        variants:[{
-          id:'variant-1', name:'ปกติ', barcode:'BAR-DUP', price:10, costPrice:4, stock:2,
-          fractions:[{ id:'fraction-1', name:'แพ็ก', ratio:0, price:-1, barcode:'BAR-DUP' }]
-        }]
-      },
-      {
-        id:'health-2', name:'สินค้า B', code:'dup',
-        variants:[{ id:'variant-2', name:'', barcode:'', price:NaN, costPrice:-1, stock:-1, fractions:[] }]
-      }
-    ]);
-    assert.ok(findings.some(item => item.type === 'product-code-duplicate' && item.productId === 'health-1'));
-    assert.ok(findings.some(item => item.type === 'product-code-duplicate' && item.productId === 'health-2'));
-    assert.ok(findings.some(item => item.type === 'barcode-duplicate' && item.fractionId === 'fraction-1'));
-    assert.ok(findings.some(item => item.type === 'fraction-ratio' && item.fractionId === 'fraction-1'));
-    assert.ok(findings.some(item => item.type === 'fraction-price' && item.fractionId === 'fraction-1'));
-    assert.ok(findings.some(item => item.type === 'variant-name' && item.variantId === 'variant-2'));
-    assert.ok(findings.some(item => item.type === 'variant-price' && item.variantId === 'variant-2'));
-    assert.ok(findings.some(item => item.type === 'variant-costPrice' && item.variantId === 'variant-2'));
-    assert.ok(findings.some(item => item.type === 'variant-stock' && item.variantId === 'variant-2'));
-    assert.ok(inspectProductHealth([null]).some(item => item.type === 'product-row'));
-  });
-
-  test('Safe health repair trims descriptive names without changing identifiers', () => {
-    const product = {
-      id:'health-trim', name:' Product ', code:' CODE ',
-      variants:[{ id:'variant-trim', name:' Unit ', fractions:[{ id:'fraction-trim', name:' Pack ' }] }]
-    };
-    const { touched, repaired } = repairProductWhitespace([product, null]);
-    assert.equal(repaired, 3);
-    assert.deepEqual(touched, [product]);
-    assert.equal(product.name, 'Product');
-    assert.equal(product.variants[0].name, 'Unit');
-    assert.equal(product.variants[0].fractions[0].name, 'Pack');
-    assert.equal(product.code, ' CODE ');
-    assert.equal(product.dirty, true);
-  });
   assert.equal(product.variants[0].fractions[0].name, 'แพ็ก');
   assert.equal(product.variants[0].fractions[0].ratio, 12);
   assert.throws(() => addProduct({
@@ -144,6 +104,47 @@ test('Selling price calculator and fractional product creation validate their va
     code:'TEST-FRACTION-BAD',
     fractions:[{ name:'ชิ้น', ratio:0, price:5, barcode:'' }]
   }), /อัตราส่วนหน่วยย่อย/);
+});
+
+test('Product health inspection finds invalid values and duplicate identifiers', () => {
+  const findings = inspectProductHealth([
+    {
+      id:'health-1', name:'สินค้า A', code:'DUP',
+      variants:[{
+        id:'variant-1', name:'ปกติ', barcode:'BAR-DUP', price:10, costPrice:4, stock:2,
+        fractions:[{ id:'fraction-1', name:'แพ็ก', ratio:0, price:-1, barcode:'BAR-DUP' }]
+      }]
+    },
+    {
+      id:'health-2', name:'สินค้า B', code:'dup',
+      variants:[{ id:'variant-2', name:'', barcode:'', price:NaN, costPrice:-1, stock:-1, fractions:[] }]
+    }
+  ]);
+  assert.ok(findings.some(item => item.type === 'product-code-duplicate' && item.productId === 'health-1'));
+  assert.ok(findings.some(item => item.type === 'product-code-duplicate' && item.productId === 'health-2'));
+  assert.ok(findings.some(item => item.type === 'barcode-duplicate' && item.fractionId === 'fraction-1'));
+  assert.ok(findings.some(item => item.type === 'fraction-ratio' && item.fractionId === 'fraction-1'));
+  assert.ok(findings.some(item => item.type === 'fraction-price' && item.fractionId === 'fraction-1'));
+  assert.ok(findings.some(item => item.type === 'variant-name' && item.variantId === 'variant-2'));
+  assert.ok(findings.some(item => item.type === 'variant-price' && item.variantId === 'variant-2'));
+  assert.ok(findings.some(item => item.type === 'variant-costPrice' && item.variantId === 'variant-2'));
+  assert.ok(findings.some(item => item.type === 'variant-stock' && item.variantId === 'variant-2'));
+  assert.ok(inspectProductHealth([null]).some(item => item.type === 'product-row'));
+});
+
+test('Safe health repair trims descriptive names without changing identifiers', () => {
+  const product = {
+    id:'health-trim', name:' Product ', code:' CODE ',
+    variants:[{ id:'variant-trim', name:' Unit ', fractions:[{ id:'fraction-trim', name:' Pack ' }] }]
+  };
+  const { touched, repaired } = repairProductWhitespace([product, null]);
+  assert.equal(repaired, 3);
+  assert.deepEqual(touched, [product]);
+  assert.equal(product.name, 'Product');
+  assert.equal(product.variants[0].name, 'Unit');
+  assert.equal(product.variants[0].fractions[0].name, 'Pack');
+  assert.equal(product.code, ' CODE ');
+  assert.equal(product.dirty, true);
 });
 
 test('Explicit zero prices are preserved and blank CSV prices alone use cost', () => {
