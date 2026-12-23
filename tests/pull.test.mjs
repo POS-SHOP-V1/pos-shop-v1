@@ -10,7 +10,7 @@ let tick = 0;
 // ---- seed server: 2500 products, 1 variant each (+ a few with 2), 2500 links, a few fractions
 server.tables.categories=[{id:uid('c',1),parent_id:null,name:'A',icon:'x',color:'#000',display_order:1},{id:uid('c',2),parent_id:null,name:'B',icon:'x',color:'#000',display_order:2}];
 server.tables.suppliers=[{id:uid('s',1),name:'S1',phone:'',address:''}];
-server.tables.products=[]; server.tables.product_variants=[]; server.tables.product_categories=[]; server.tables.product_fractions=[]; server.tables.customers=[];
+server.tables.products=[]; server.tables.product_variants=[]; server.tables.product_categories=[]; server.tables.product_fractions=[]; server.tables.product_deletions=[]; server.tables.customers=[];
 for (let i=1;i<=2500;i++){
   server.tables.products.push({id:uid('p',i),sku:'SKU'+i,name:'สินค้า '+i,image_url:null,min_stock_alert:0,is_active:true,updated_at:iso(tick++)});
   server.tables.product_variants.push({id:uid('v',i),product_id:uid('p',i),variant_name:'ปกติ',barcode:'B'+i,sku:null,price:10,cost_price:5,stock_quantity:100,stock_seeded:true,is_active:true,updated_at:iso(tick++)});
@@ -38,7 +38,7 @@ assert.equal(db.stores.products.size,2500,'persisted per-table');
 server.requests.length=0; resetWrites();
 r = await repo.pullMasterData();
 assert.equal(r.changed,false);
-assert.equal(server.requests.length,5,'5 requests when nothing changed, got '+server.requests.length);
+assert.equal(server.requests.length,6,'6 requests when nothing changed, got '+server.requests.length);
 assert.ok(!db.writes.some(w=>w.store==='products'||w.store==='customers'),'no product/customer writes: '+JSON.stringify(db.writes));
 console.log('2 idle delta OK; requests:',server.requests.length,'writes:',JSON.stringify(db.writes));
 
@@ -68,23 +68,45 @@ await repo.pullMasterData();
 assert.equal(state.products.find(p=>p.id===uid('p',9)).variants[0].stock,97,'pending op keeps local stock');
 console.log('5 pending-queue protection OK');
 
-// 6) locally dirty product survives a pull that changes it remotely
+// 6) queued hard deletion also suppresses the product before it reaches the server
+state.products = state.products.filter(p=>p.id!==uid('p',10));
+await repo.saveState({del:{products:[uid('p',10)]},meta:false});
+await (await import('./src/data/idb.js')).queueAdd({type:'delete-entity',args:{p_kind:'product-permanent',p_id:uid('p',10)}});
+server.tables.products.find(p=>p.id===uid('p',10)).updated_at=iso(tick++);
+await repo.pullMasterData();
+assert.equal(state.products.some(p=>p.id===uid('p',10)),false,'pending hard deletion hides the product from the next pull');
+console.log('6 pending hard-delete protection OK');
+
+// 7) locally dirty product survives a pull that changes it remotely
 const p11=state.products.find(p=>p.id===uid('p',11)); p11.name='แก้ในเครื่อง'; p11.dirty=true;
 const sp11=server.tables.products.find(p=>p.id===uid('p',11)); sp11.name='แก้บนเซิร์ฟเวอร์'; sp11.updated_at=iso(tick++);
 await repo.pullMasterData();
 assert.equal(state.products.find(p=>p.id===uid('p',11)).name,'แก้ในเครื่อง');
-console.log('6 dirty row wins OK');
+console.log('7 dirty row wins OK');
 
-// 7) saveState writes only what it is told to
-resetWrites(); await repo.saveState({products:[p11],meta:false});
+// 8) product deletions from another device remove even dirty local copies
+const deletedProduct = server.tables.products.find(p=>p.id===uid('p',11));
+server.tables.products = server.tables.products.filter(p=>p.id!==uid('p',11));
+server.tables.product_variants = server.tables.product_variants.filter(v=>v.product_id!==uid('p',11));
+server.tables.product_categories = server.tables.product_categories.filter(l=>l.product_id!==uid('p',11));
+server.tables.product_deletions.push({product_id:uid('p',11),updated_at:iso(tick++)});
+resetWrites(); r = await repo.pullMasterData();
+assert.equal(state.products.some(p=>p.id===uid('p',11)),false,'server tombstone overrides dirty local product');
+assert.equal(db.stores.products.has(uid('p',11)),false,'deleted product removed from IndexedDB');
+assert.equal(r.changed,true);
+console.log('8 product tombstone propagation OK');
+
+// 9) saveState writes only what it is told to
+const p12 = state.products.find(p=>p.id===uid('p',12));
+resetWrites(); await repo.saveState({products:[p12],meta:false});
 assert.deepEqual(db.writes,[{store:'products',clear:false,put:1,del:0}]);
 resetWrites(); await repo.saveState();
 assert.deepEqual(db.writes.map(w=>w.store),['meta']);
-console.log('7 row-level saveState OK');
+console.log('9 row-level saveState OK');
 
-// 8) force pull concurrent with a normal pull
+// 10) force pull concurrent with a normal pull
 server.requests.length=0;
 const a=repo.pullMasterData(); const b=repo.pullMasterData({force:true});
 await Promise.all([a,b]);
-console.log('8 concurrent pull requests:',server.requests.length,'(force requested; see below)');
+console.log('10 concurrent pull requests:',server.requests.length,'(force requested; see below)');
 console.log('ALL DONE');

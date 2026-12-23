@@ -6,7 +6,7 @@ const sql = readFileSync(new URL('../SMART-POS-v1.0.0-FULL-INSTALL.sql', import.
 const lower = sql.toLowerCase();
 
 test('Fresh install is transaction wrapped and non-destructive', () => {
-  assert.match(lower, /^-- smart-pos v1\.0\.0/);
+  assert.match(lower, /^-- smart-pos v1\.0\.2/);
   assert.match(lower, /\nbegin;\s/);
   assert.match(lower, /\ncommit;/);
   assert.doesNotMatch(lower, /^\s*(drop|truncate)\s/m);
@@ -15,7 +15,7 @@ test('Fresh install is transaction wrapped and non-destructive', () => {
 test('Owner-only single-shop schema exists', () => {
   for (const table of [
     'app_users','categories','products','product_categories','product_variants','product_fractions',
-    'customers','customer_ledger','suppliers','shifts','bills','bill_items','returns','return_items',
+    'product_deletions','customers','customer_ledger','suppliers','shifts','bills','bill_items','returns','return_items',
     'inventory_movements','purchase_orders','purchase_order_items','accounts_payable','cash_ledger',
     'audit_logs','device_sessions'
   ]) assert.match(lower, new RegExp(`create table public\\.${table}\\b`), `${table} missing`);
@@ -59,6 +59,21 @@ test('Core transactional RPCs remain present and authenticated-only', () => {
   assert.match(lower, /grant usage on schema public to authenticated/);
 });
 
-test('Schema version identifies SMART-POS v1.0.0 contract', () => {
-  assert.match(lower, /create or replace function public\.pos_schema_version\(\) returns integer language sql immutable as \$\$ select 100 \$\$/);
+test('Schema version identifies SMART-POS v1.0.2 contract', () => {
+  assert.match(lower, /create or replace function public\.pos_schema_version\(\) returns integer language sql immutable as \$\$ select 102 \$\$/);
+});
+
+test('Product hard-delete migration preserves history and propagates deletion', () => {
+  const patch = readFileSync(new URL('../PATCH-1.0.1-to-1.0.2.sql', import.meta.url), 'utf8').toLowerCase();
+  assert.match(patch, /pos_schema_version\(\) <> 101/);
+  assert.match(patch, /create table public\.product_deletions/);
+  assert.match(patch, /alter table public\.inventory_movements alter column variant_id drop not null/);
+  assert.match(patch, /delete from public\.products where id=p_id/);
+  assert.match(patch, /when 'product' then update public\.products set is_active=false/);
+  assert.match(patch, /when 'product-permanent' then/);
+  assert.match(patch, /update public\.bill_items set product_id=null,variant_id=null,fraction_id=null/);
+  assert.match(patch, /update public\.return_items set variant_id=null,fraction_id=null/);
+  assert.match(patch, /update public\.inventory_movements set variant_id=null/);
+  assert.match(patch, /grant select on public\.product_deletions to authenticated/);
+  assert.match(patch, /select 102/);
 });

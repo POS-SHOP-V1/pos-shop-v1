@@ -1,4 +1,4 @@
--- SMART-POS v1.0.0 | CLEAN REWRITE | SUPABASE FULL INSTALL
+-- SMART-POS v1.0.2 | schema 102 | SUPABASE FULL INSTALL
 -- One shop / one owner account / 2-3 registered devices.
 -- Supabase is the shared server; each device keeps its own IndexedDB offline store.
 -- This is a FRESH INSTALL script. It intentionally aborts if target objects already exist.
@@ -18,7 +18,7 @@ declare
 begin
   foreach v_name in array ARRAY[
     'app_users','categories','products','product_categories','product_variants','device_sessions',
-    'product_fractions','customers','customer_ledger','suppliers','shifts','bills',
+    'product_fractions','product_deletions','customers','customer_ledger','suppliers','shifts','bills',
     'bill_items','returns','return_items','inventory_movements','purchase_orders',
     'purchase_order_items','accounts_payable','cash_ledger','audit_logs','product_variants_view'
   ] loop
@@ -104,6 +104,7 @@ create unique index product_variants_barcode_uq on public.product_variants(barco
 create index product_variants_product_idx on public.product_variants(product_id);
 create table public.product_fractions(id uuid primary key default gen_random_uuid(),variant_id uuid not null references public.product_variants(id) on delete cascade,fraction_name text not null,quantity_ratio numeric(14,6) not null check(quantity_ratio>0),price numeric(14,2) not null default 0 check(price>=0),barcode text,created_at timestamptz not null default now());
 create unique index product_fractions_barcode_uq on public.product_fractions(barcode) where barcode is not null and barcode<>'';
+create table public.product_deletions(product_id uuid primary key,updated_at timestamptz not null default now());
 create view public.product_variants_view as select v.*,p.name as product_name,p.sku as product_sku,p.image_url,p.min_stock_alert from public.product_variants v join public.products p on p.id=v.product_id;
 
 create table public.customers(
@@ -136,7 +137,7 @@ create table public.bill_items(id uuid primary key default gen_random_uuid(),bil
 create index bill_items_bill_idx on public.bill_items(bill_id);
 create table public.returns(id uuid primary key default gen_random_uuid(),bill_id uuid not null references public.bills(id),return_ref text unique not null,shift_id uuid references public.shifts(id),total numeric(14,2) not null default 0,created_at timestamptz not null default now());
 create table public.return_items(id uuid primary key default gen_random_uuid(),return_id uuid not null references public.returns(id) on delete cascade,bill_item_id uuid not null references public.bill_items(id),variant_id uuid references public.product_variants(id),fraction_id uuid references public.product_fractions(id),quantity numeric(14,4) not null check(quantity>0),unit_price numeric(14,2) not null check(unit_price>=0));
-create table public.inventory_movements(id uuid primary key default gen_random_uuid(),variant_id uuid not null references public.product_variants(id),movement_type text not null,quantity numeric(18,6) not null,stock_before numeric(18,6) not null,stock_after numeric(18,6) not null,unit_cost numeric(14,4) not null default 0,reference_id uuid,reason text,created_at timestamptz not null default now(),created_by uuid references public.app_users(id));
+create table public.inventory_movements(id uuid primary key default gen_random_uuid(),variant_id uuid references public.product_variants(id),movement_type text not null,quantity numeric(18,6) not null,stock_before numeric(18,6) not null,stock_after numeric(18,6) not null,unit_cost numeric(14,4) not null default 0,reference_id uuid,reason text,created_at timestamptz not null default now(),created_by uuid references public.app_users(id));
 create table public.purchase_orders(id uuid primary key default gen_random_uuid(),client_ref text unique not null,supplier_id uuid references public.suppliers(id),doc_ref text,credit_terms integer not null default 30,status text not null default 'RECEIVED',received_at timestamptz not null default now(),total numeric(14,2) not null default 0,delivery_note_paths jsonb not null default '[]'::jsonb,created_at timestamptz not null default now());
 create table public.purchase_order_items(id uuid primary key default gen_random_uuid(),purchase_order_id uuid not null references public.purchase_orders(id) on delete cascade,product_id uuid references public.products(id),variant_id uuid references public.product_variants(id),quantity numeric(14,4) not null,unit_cost numeric(14,4) not null);
 create table public.accounts_payable(id uuid primary key default gen_random_uuid(),supplier_id uuid references public.suppliers(id),purchase_order_id uuid references public.purchase_orders(id),doc_ref text,amount numeric(14,2) not null,credit_terms integer,status text not null default 'UNPAID',created_at timestamptz not null default now(),paid_at timestamptz);
@@ -197,7 +198,7 @@ create trigger cash_ledger_protect_closed before update or delete on public.cash
 create unique index shifts_single_open_uq on public.shifts((status)) where status='OPEN';
 
 -- 4. RPCs. Transactional writes validate the signed-in owner and execute atomically.
-create or replace function public.pos_schema_version() returns integer language sql immutable as $$ select 100 $$;
+create or replace function public.pos_schema_version() returns integer language sql immutable as $$ select 102 $$;
 
 -- A single Bangkok business-day register is shared by all devices. The advisory lock
 -- makes the first-open flow idempotent even when 2-3 devices start simultaneously.
@@ -616,9 +617,27 @@ begin
 end $$;
 
 create or replace function public.delete_entity(p_kind text,p_id uuid,p_note text) returns jsonb language plpgsql security definer set search_path=public,pg_temp as $$
+declare v_deleted boolean:=false;
 begin if not public.is_pos_owner() then raise exception 'ไม่มีสิทธิ์'; end if;
  case lower(p_kind)
  when 'product' then update public.products set is_active=false,updated_at=now() where id=p_id;
+ when 'product-permanent' then
+  if exists(select 1 from public.products where id=p_id) then
+   insert into public.product_deletions(product_id,updated_at) values(p_id,now())
+    on conflict(product_id) do update set updated_at=excluded.updated_at;
+   update public.bill_items set product_id=null,variant_id=null,fraction_id=null
+    where product_id=p_id or variant_id in(select id from public.product_variants where product_id=p_id);
+   update public.purchase_order_items set product_id=null,variant_id=null
+    where product_id=p_id or variant_id in(select id from public.product_variants where product_id=p_id);
+   update public.return_items set variant_id=null,fraction_id=null
+    where variant_id in(select id from public.product_variants where product_id=p_id);
+   update public.inventory_movements set variant_id=null
+    where variant_id in(select id from public.product_variants where product_id=p_id);
+   delete from public.products where id=p_id;
+   v_deleted:=true;
+  elsif not exists(select 1 from public.product_deletions where product_id=p_id) then
+   raise exception 'ไม่พบสินค้าในฐานข้อมูล';
+  end if;
  when 'customer' then
   if exists(select 1 from public.customers where id=p_id and debt>0) then raise exception 'ลูกค้ารายนี้ยังมียอดหนี้ค้างชำระ ต้องรับชำระให้ครบก่อนจึงจะปิดใช้งานได้'; end if;
   update public.customers set is_active=false,updated_at=now() where id=p_id;
@@ -630,7 +649,10 @@ begin if not public.is_pos_owner() then raise exception 'ไม่มีสิ�
  when 'variant' then update public.product_variants set is_active=false where id=p_id;
  else raise exception 'ประเภทข้อมูลนี้ไม่อนุญาตให้ลบ: %',p_kind;
  end case;
- insert into public.audit_logs(actor_app_user_id,actor_name,actor_role,action,entity,entity_id,detail) values((select u.id from public.app_users u where u.auth_user_id=auth.uid()),'OWNER','OWNER','DELETE',lower(p_kind),p_id,p_note);
+ if v_deleted or lower(p_kind)<>'product-permanent' then
+  insert into public.audit_logs(actor_app_user_id,actor_name,actor_role,action,entity,entity_id,detail)
+   values((select u.id from public.app_users u where u.auth_user_id=auth.uid()),'OWNER','OWNER','DELETE',lower(p_kind),p_id,p_note);
+ end if;
  return jsonb_build_object('deleted',true);
 end $$;
 
@@ -638,7 +660,7 @@ end $$;
 -- and operational records the HTML intentionally upserts. Sales/returns/stock/AP/AR
 -- transaction tables are write-protected from the browser and changed only by RPCs.
 do $$ declare t text; begin
- foreach t in array array['app_users','categories','products','product_categories','product_variants','device_sessions','product_fractions','customers','customer_ledger','suppliers','shifts','bills','bill_items','returns','return_items','inventory_movements','purchase_orders','purchase_order_items','accounts_payable','cash_ledger','audit_logs'] loop
+ foreach t in array array['app_users','categories','products','product_categories','product_variants','device_sessions','product_fractions','product_deletions','customers','customer_ledger','suppliers','shifts','bills','bill_items','returns','return_items','inventory_movements','purchase_orders','purchase_order_items','accounts_payable','cash_ledger','audit_logs'] loop
   execute format('alter table public.%I enable row level security',t);
   execute format('create policy owner_select on public.%I for select to authenticated using ((select public.is_pos_owner()))',t);
  end loop;

@@ -127,7 +127,7 @@ function pendingFromQueue(queue) {
   const pend = { stock: new Set(), cost: new Set(), deleted: new Map() };
   for (const operation of queue) {
     if (operation.type === 'delete-entity') {
-      const kind = operation.args?.p_kind;
+      const kind = operation.args?.p_kind === 'product-permanent' ? 'product' : operation.args?.p_kind;
       if (!pend.deleted.has(kind)) pend.deleted.set(kind, new Set());
       pend.deleted.get(kind).add(operation.args.p_id);
     } else if (operation.type === 'sale' || operation.type === 'return') {
@@ -197,17 +197,20 @@ async function doPull(force) {
   const catalogFull = !cursors.products || !cursors.variants;
   const customersFull = !cursors.customers;
 
-  const [cats, supps, allProductRows, variantRows, allCustomerRows] = await Promise.all([
+  const [cats, supps, allProductRows, variantRows, allCustomerRows, deletedProductRows] = await Promise.all([
     fetchAll(client, 'categories'),
     fetchAll(client, 'suppliers'),
     fetchAll(client, 'products', { since: catalogFull ? null : since('products') }),
     fetchAll(client, 'product_variants', { since: catalogFull ? null : since('variants') }),
-    fetchAll(client, 'customers', { since: customersFull ? null : since('customers') })
+    fetchAll(client, 'customers', { since: customersFull ? null : since('customers') }),
+    fetchAll(client, 'product_deletions', { since: catalogFull || !cursors.productDeletions ? null : since('productDeletions') })
   ]);
 
+  const deletedProductIds = new Set(deletedProductRows.map(row => row.product_id));
   // หน้าต่างเหลื่อม 2 นาทีทำให้ได้แถวที่เรามีอยู่แล้วกลับมาซ้ำ: ข้ามแถวที่ updated_at ตรงกับที่ถืออยู่ ไม่ต้องดึงลูก/เขียนซ้ำ
   const heldProducts = new Map(state.products.map(p => [p.id, p]));
-  const productRows = catalogFull ? allProductRows : allProductRows.filter(p => heldProducts.get(p.id)?.serverUpdatedAt !== p.updated_at);
+  const productRows = (catalogFull ? allProductRows : allProductRows.filter(p => heldProducts.get(p.id)?.serverUpdatedAt !== p.updated_at))
+    .filter(p => !deletedProductIds.has(p.id));
   const heldCustomers = new Map(state.customers.map(c => [c.id, c]));
   const customerRows = customersFull ? allCustomerRows : allCustomerRows.filter(c => heldCustomers.get(c.id)?.serverUpdatedAt !== c.updated_at);
 
@@ -312,9 +315,9 @@ async function doPull(force) {
   }
 
   // ดึงเต็มครั้งแรก: เอาแถวที่เคยซิงก์แล้วแต่ไม่มีบนเซิร์ฟเวอร์ออก (เหมือนพฤติกรรมเดิม)
-  if (catalogFull) {
+  if (catalogFull || deletedProductIds.size) {
     state.products = state.products.filter(p => {
-      const keep = remoteSeen.has(p.id) || p.dirty || !p.serverSynced;
+      const keep = !deletedProductIds.has(p.id) && (!catalogFull || remoteSeen.has(p.id) || p.dirty || !p.serverSynced);
       if (!keep) removedProducts.push(p.id);
       return keep;
     });
@@ -354,7 +357,7 @@ async function doPull(force) {
   const suppliersChanged = JSON.stringify(state.suppliers) !== beforeSuppliers;
 
   const next = { ...cursors };
-  for (const [key, rows] of [['products', allProductRows], ['variants', variantRows], ['customers', allCustomerRows]]) {
+  for (const [key, rows] of [['products', allProductRows], ['variants', variantRows], ['customers', allCustomerRows], ['productDeletions', deletedProductRows]]) {
     const latest = maxUpdated(rows);
     if (latest && (!next[key] || latest > next[key])) next[key] = latest;
   }

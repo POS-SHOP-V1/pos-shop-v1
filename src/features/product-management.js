@@ -564,6 +564,38 @@ export function createProductManagement({
     });
   }
 
+  async function deleteProductPermanently(productId) {
+    const index = state.products.findIndex(item => item.id === productId);
+    if (index < 0) return;
+    const product = state.products[index];
+    if (!confirm(`ลบสินค้า "${product.name || 'ไม่มีชื่อ'}" ออกจากเครื่องและฐานข้อมูลจริงหรือไม่? การลบย้อนกลับไม่ได้ แต่ประวัติการขาย/รับสินค้าจะยังคงอยู่`)) return;
+
+    const operation = await enqueueOperation({
+      type:'delete-entity',
+      args:{ p_kind:'product-permanent', p_id:product.id, p_note:'ลบสินค้าจริงจากระบบตรวจสุขภาพข้อมูล' }
+    });
+    state.products.splice(index, 1);
+    try {
+      await saveState({ del:{ products:[product.id] }, meta:false });
+    } catch (error) {
+      state.products.splice(index, 0, product);
+      await removeQueuedOperation(operation.id);
+      throw error;
+    }
+
+    picked.delete(product.id);
+    bumpDataVersion();
+    renderProducts();
+    renderSaleProducts();
+    await safeSync();
+    showProductHealth();
+
+    const queued = (await listQueuedOperations()).find(item => item.id === operation.id);
+    if (queued?.status === 'failed') alert(`ลบสินค้าออกจากเครื่องแล้ว แต่ฐานข้อมูลปฏิเสธการลบ: ${queued.lastError || 'กรุณาตรวจสอบรายการซิงก์ที่ผิดพลาด'}`);
+    else if (queued) alert('ลบสินค้าออกจากเครื่องแล้ว รอซิงก์เพื่อลบออกจากฐานข้อมูลจริง');
+    else alert('ลบสินค้าออกจากเครื่องและฐานข้อมูลจริงแล้ว');
+  }
+
   function showProductHealth() {
     const findings = inspectProductHealth(state.products);
     const root = $('modal-root');
@@ -582,9 +614,10 @@ export function createProductManagement({
     };
     const list = $('health-result-list');
     list.innerHTML = findings.map((finding, index) => {
-      const editable = Boolean(finding.productId && (finding.variantId || finding.type === 'variants'));
+      const editable = Boolean(finding.productId && (finding.variantId || finding.type === 'variants' || finding.type === 'product-code-duplicate'));
       const label = finding.type === 'variants' ? 'เพิ่มรุ่น' : finding.type === 'variant-stock' ? 'ปรับสต็อก' : 'แก้ไข';
-      return `<div class="card row between" style="gap:10px;padding:10px"><span class="grow"><b>${esc(finding.productName)}</b><span class="muted"> · ${esc(finding.detail)}</span></span><button class="btn small" type="button" data-health-edit="${index}" ${editable ? '' : 'disabled'}>${editable ? label : 'แก้ไขไม่ได้'}</button></div>`;
+      const deletable = Boolean(finding.productId);
+      return `<div class="card row between" style="gap:10px;padding:10px"><span class="grow"><b>${esc(finding.productName)}</b><span class="muted"> · ${esc(finding.detail)}</span></span><div class="row"><button class="btn small" type="button" data-health-edit="${index}" ${editable ? '' : 'disabled'}>${editable ? label : 'แก้ไขไม่ได้'}</button><button class="btn small danger" type="button" data-health-delete="${index}" ${deletable ? '' : 'disabled'}>ลบสินค้าจริง</button></div></div>`;
     }).join('');
     list.querySelectorAll('[data-health-edit]').forEach(button => button.addEventListener('click', () => {
       const finding = findings[Number(button.dataset.healthEdit)];
@@ -592,11 +625,15 @@ export function createProductManagement({
       else if (finding.type === 'variant-stock') adjustStock(finding.variantId).catch(error => alert(error.message || String(error)));
       else editProduct(finding.productId, finding.variantId, finding.fractionId);
     }));
+    list.querySelectorAll('[data-health-delete]').forEach(button => button.addEventListener('click', () => {
+      const finding = findings[Number(button.dataset.healthDelete)];
+      deleteProductPermanently(finding.productId).catch(error => alert(error.message || String(error)));
+    }));
   }
 
   function editProduct(id, variantId, fractionId = '') {
     const product = state.products.find(item => item.id === id);
-    const variant = product?.variants?.find(item => item.id === variantId);
+    const variant = product?.variants?.find(item => item.id === variantId) || product?.variants?.[0];
     if (!product || !variant) return;
     const selectedFraction = variant.fractions?.find(item => item.id === fractionId);
     modalForm('แก้ไขสินค้า', `
