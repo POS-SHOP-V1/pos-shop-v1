@@ -1,16 +1,6 @@
 import { findDuplicateGroups, deactivateDuplicates, inspectProductQuality, severityOf, TYPE_LABELS, findingsToCsv, splitExistingNames, normalizeName } from './product-health.js';
+import { TABLE_COLUMNS as PRODUCT_COLUMNS, cellHtml, rowNotes, applyCellEdit } from './product-table.js';
 
-const PRODUCT_COLUMNS = [
-  { id:'name', label:'สินค้า' },
-  { id:'code', label:'รหัส' },
-  { id:'barcode', label:'บาร์โค้ด' },
-  { id:'price', label:'ราคา' },
-  { id:'cost', label:'ราคาทุน' },
-  { id:'stock', label:'คงเหลือ' },
-  { id:'minimum', label:'สต็อกขั้นต่ำ' },
-  { id:'category', label:'หมวดหมู่' },
-  { id:'status', label:'สถานะ' }
-];
 
 function parseCsv(text) {
   const rows = []; let row = [], field = '', quoted = false;
@@ -212,8 +202,8 @@ export function createProductManagement({
   let productPage = 1;
   const picked = new Set();
   let pageIds = [], filteredIds = [];
-  const columnStorageKey = 'smart-pos-product-columns';
-  const defaultColumns = ['name','code','price','stock','status'];
+  const columnStorageKey = 'smart-pos-product-columns-v2';
+  const defaultColumns = PRODUCT_COLUMNS.map(column => column.id);
   const savedColumns = localStorage.getItem(columnStorageKey);
   const parsedColumns = savedColumns?.split(',').filter(id => PRODUCT_COLUMNS.some(column => column.id === id)) || [];
   let visibleColumns = new Set(parsedColumns.length ? parsedColumns : defaultColumns);
@@ -273,25 +263,6 @@ export function createProductManagement({
     }
   }
 
-  function productMeta(product, variant) {
-    const names = state.categories.filter(category => (product.categoryIds || []).includes(category.id)).map(categoryLabel);
-    const units = (variant.fractions || []).map(fraction => fraction.name);
-    return [names.join(', '), product.minStockAlert ? `ขั้นต่ำ ${product.minStockAlert}` : '', units.length ? `แบ่งขาย: ${units.join(', ')}` : '']
-      .filter(Boolean).map(text => ` · ${esc(text)}`).join('');
-  }
-
-  function renderProductColumn(id, {product,variant}) {
-    if (id === 'name') return `<b>${esc(product.name)}</b><div class="muted">${esc(variant.name)}${productMeta(product, variant)}</div>`;
-    if (id === 'code') return esc(product.code || variant.sku || variant.barcode || '-');
-    if (id === 'barcode') return esc(variant.barcode || '-');
-    if (id === 'price') return money(variant.price);
-    if (id === 'cost') return money(variant.costPrice);
-    if (id === 'stock') return Number(variant.stock || 0).toLocaleString('th-TH');
-    if (id === 'minimum') return Number(product.minStockAlert || 0).toLocaleString('th-TH');
-    if (id === 'category') return esc(state.categories.filter(category => (product.categoryIds || []).includes(category.id)).map(categoryLabel).join(', ') || '-');
-    return product.active === false ? 'เลิกขาย' : 'กำลังขาย';
-  }
-
   function updateBulkBar() {
     $('bulk-count').textContent = `เลือก ${picked.size.toLocaleString('th-TH')} สินค้า`;
     $('bulk-page').checked = pageIds.length > 0 && pageIds.every(id => picked.has(id));
@@ -331,7 +302,7 @@ export function createProductManagement({
     alert(`ตั้งสต็อกแล้ว ${variants.length} รุ่นสินค้า`);
   }
 
-  async function setProductsAvailability(products, active) {
+  async function setProductsAvailability(products, active, { redraw = true } = {}) {
     for (const product of products) {
       if (active) {
         const queuedDeletes = (await listQueuedOperations()).filter(operation =>
@@ -350,7 +321,7 @@ export function createProductManagement({
     }
     await saveState({ products, meta:false });
     bumpDataVersion();
-    renderProducts();
+    if (redraw) renderProducts();
     renderSaleProducts();
     await safeSync();
   }
@@ -478,7 +449,7 @@ export function createProductManagement({
     const pageCount = Math.max(1,Math.ceil(rows.length / pageSize));
     productPage = Math.min(productPage,pageCount);
     const visible = rows.slice((productPage-1)*pageSize,productPage*pageSize);
-    $('product-table').innerHTML = visible.map(row => `<tr><td><input type="checkbox" data-pick="${esc(row.product.id)}" ${picked.has(row.product.id) ? 'checked' : ''} style="width:22px;height:22px"></td>${PRODUCT_COLUMNS.filter(column => visibleColumns.has(column.id)).map(column => `<td>${renderProductColumn(column.id, row)}</td>`).join('')}<td><div class="row"><button class="btn small" data-edit-product="${esc(row.product.id)}" data-edit-variant="${esc(row.variant.id)}">แก้ไข</button>${row.variant.active !== false ? `<button class="btn small" data-adjust-stock="${esc(row.variant.id)}">ปรับสต็อก</button>` : ''}<button class="btn small ${row.product.active === false ? '' : 'danger'}" data-toggle-product="${esc(row.product.id)}" data-active="${row.product.active === false ? 'true' : 'false'}">${row.product.active === false ? 'เปิดขาย' : 'เลิกขาย'}</button></div></td></tr>`).join('') || `<tr><td colspan="${visibleColumns.size + 2}" class="empty">ไม่มีสินค้า</td></tr>`;
+    $('product-table').innerHTML = visible.map(row => `<tr><td class="col-pick"><input type="checkbox" data-pick="${esc(row.product.id)}" ${picked.has(row.product.id) ? 'checked' : ''} style="width:22px;height:22px"></td>${PRODUCT_COLUMNS.filter(column => visibleColumns.has(column.id)).map(column => `<td class="col-${column.id}">${cellHtml(column.id, row, cellContext())}</td>`).join('')}<td><div class="row"><button class="btn small" data-edit-product="${esc(row.product.id)}" data-edit-variant="${esc(row.variant.id)}">รายละเอียด</button><button class="btn small" data-add-variant="${esc(row.product.id)}">+ รุ่น</button><button class="btn small" data-toggle-variant="${esc(row.variant.id)}">${row.variant.active === false ? 'เปิดรุ่น' : 'ปิดรุ่น'}</button><button class="btn small" data-adjust-stock="${esc(row.variant.id)}">ปรับสต็อก</button><button class="btn small danger" data-delete-product="${esc(row.product.id)}">ลบ</button></div></td></tr>`).join('') || `<tr><td colspan="${visibleColumns.size + 2}" class="empty">ไม่มีสินค้า</td></tr>`;
     pageIds = [...new Set(visible.map(row => row.product.id))];
     filteredIds = rows.map(row => row.product.id);
     updateBulkBar();
@@ -486,19 +457,119 @@ export function createProductManagement({
     $('product-page-label').textContent = `แสดง ${rows.length ? (productPage-1)*pageSize+1 : 0}-${Math.min(productPage*pageSize,rows.length)} จาก ${rows.length} รุ่นสินค้า · หน้า ${productPage}/${pageCount}`;
     $('product-page-prev').disabled = productPage <= 1;
     $('product-page-next').disabled = productPage >= pageCount;
-    $('product-table').querySelectorAll('[data-edit-product]').forEach(button => button.addEventListener('click', () => editProduct(button.dataset.editProduct, button.dataset.editVariant)));
-    $('product-table').querySelectorAll('[data-toggle-product]').forEach(button => button.addEventListener('click', () => {
-      const product = state.products.find(item => item.id === button.dataset.toggleProduct);
+  }
+
+  const cellContext = () => ({ esc, categories:state.categories, categoryLabel });
+  const syncSoon = debounce(() => Promise.resolve(safeSync()).catch(() => {}), 1200);
+
+  function findVariant(variantId) {
+    for (const product of state.products) {
+      const variant = (product.variants || []).find(item => item.id === variantId);
+      if (variant) return { product, variant };
+    }
+    return {};
+  }
+
+  // วาดใหม่เฉพาะช่องของสินค้าที่แก้ (ไม่วาดทั้งตาราง โฟกัสจึงไม่หลุดตอนกด Tab ไปช่องถัดไป)
+  function refreshProductCells(product, field) {
+    for (const element of $('product-table').querySelectorAll('[data-field]')) {
+      const found = findVariant(element.dataset.variant);
+      if (found.product !== product || element.dataset.field !== field) continue;
+      element.value = field === 'status' ? (product.active === false ? 'inactive' : 'active')
+        : field === 'category' ? ((product.categoryIds || []).length > 1 ? '__keep' : product.categoryIds?.[0] || '')
+        : ({ name:product.name, code:product.code, minimum:product.minStockAlert || 0, variant:found.variant.name, barcode:found.variant.barcode,
+             price:found.variant.price, cost:found.variant.costPrice, stock:found.variant.stock ?? 0 })[field] ?? '';
+    }
+    for (const note of $('product-table').querySelectorAll('[data-note]')) {
+      const found = findVariant(note.dataset.note);
+      if (found.product === product) note.textContent = rowNotes(product, found.variant);
+    }
+  }
+
+  async function setStock(product, variant, value, mode, reason) {
+    const nextStock = mode === 'SET' ? value : Number(variant.stock || 0) + value;
+    if (variant.stockSeeded) {
+      await enqueueOperation({ type:'adjust-stock', args:{ p_variant_id:variant.id, p_mode:mode, p_value:value, p_reason:reason, p_op_ref:newId() } });
+    } else variant.openingStock = nextStock;
+    variant.stock = nextStock;
+    bumpDataVersion();
+    await saveState({ products:[product], meta:false });
+  }
+
+  async function commitCell(element) {
+    const { field } = element.dataset;
+    const { product, variant } = findVariant(element.dataset.variant);
+    if (!product) return;
+    try {
+      if (field === 'stock') {
+        const value = Number(element.value);
+        if (!element.value.trim() || !Number.isFinite(value) || value < 0) throw new Error('จำนวนสต็อกต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป');
+        if (value === Number(variant.stock || 0)) return;
+        await setStock(product, variant, value, 'SET', 'แก้จากตารางสินค้า');
+      } else if (field === 'status') {
+        product.editRev = (product.editRev || 0) + 1;
+        await setProductsAvailability([product], element.value === 'active', { redraw:false });
+      } else {
+        if (!applyCellEdit(state.products, product, variant, field, element.value)) return refreshProductCells(product, field);
+        bumpDataVersion();
+        await saveState({ products:[product], meta:false });
+      }
+      refreshProductCells(product, field);
+      element.classList.add('saved');
+      setTimeout(() => element.classList.remove('saved'), 900);
+      renderSaleProducts();
+      syncSoon();
+    } catch (error) {
+      refreshProductCells(product, field);
+      alert(error.message || String(error));
+    }
+  }
+
+  async function saveImage(product, dataUrl) {
+    product.imageLocalData = dataUrl; product.imageUrl = dataUrl; product.imageRemoteUrl = '';
+    product.dirty = true; product.editRev = (product.editRev || 0) + 1;
+    bumpDataVersion();
+    await saveState({ products:[product], meta:false });
+    for (const holder of $('product-table').querySelectorAll('[data-image]')) {
+      if (holder.dataset.image === product.id) holder.outerHTML = cellHtml('image', { product, variant:product.variants[0] }, cellContext());
+    }
+    renderSaleProducts();
+    syncSoon();
+  }
+
+  function chooseImage(productId) {
+    const picker = document.createElement('input');
+    picker.type = 'file'; picker.accept = 'image/*';
+    picker.onchange = async () => {
+      const product = state.products.find(item => item.id === productId);
+      if (!product || !picker.files?.[0]) return;
+      try { await saveImage(product, await compressImageToDataUrl(picker.files[0])); }
+      catch (error) { alert(error.message || String(error)); }
+    };
+    picker.click();
+  }
+
+  async function handleTableClick(event) {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const data = button.dataset;
+    if (data.pickImage) return chooseImage(data.pickImage);
+    if (data.removeImage) {
+      const product = state.products.find(item => item.id === data.removeImage);
+      if (product && confirm(`เอารูปของ "${product.name}" ออก?`)) await saveImage(product, '');
+    } else if (data.editProduct) editProduct(data.editProduct, data.editVariant);
+    else if (data.addVariant) addMissingVariant(data.addVariant);
+    else if (data.adjustStock) await adjustStock(data.adjustStock);
+    else if (data.deleteProduct) await deleteProductPermanently(data.deleteProduct, { fromHealth:false });
+    else if (data.toggleVariant) {
+      const { product, variant } = findVariant(data.toggleVariant);
       if (!product) return;
-      const active = button.dataset.active === 'true';
-      if (!active && !confirm(`เลิกขายสินค้า “${product.name}” หรือไม่? ประวัติการขายเดิมจะยังคงอยู่`)) return;
-      setProductsAvailability([product], active)
-        .then(() => alert(active ? 'เปิดขายสินค้าแล้ว' : 'เลิกขายสินค้าแล้ว'))
-        .catch(error => alert(error.message || String(error)));
-    }));
-    $('product-table').querySelectorAll('[data-adjust-stock]').forEach(button => button.addEventListener('click', () =>
-      adjustStock(button.dataset.adjustStock).catch(error => alert(error.message || String(error)))
-    ));
+      variant.active = variant.active === false;
+      product.dirty = true; product.editRev = (product.editRev || 0) + 1;
+      bumpDataVersion();
+      await saveState({ products:[product], meta:false });
+      renderProducts(); renderSaleProducts(); syncSoon();
+    }
   }
 
   async function adjustStock(variantId) {
@@ -515,14 +586,8 @@ export function createProductManagement({
     if (!Number.isFinite(nextStock) || nextStock < 0) return alert('จำนวนสต็อกคงเหลือห้ามติดลบ');
     if (mode === 'ADD' && value === 0) return alert('จำนวนที่ปรับต้องไม่เป็น 0');
     const reason = prompt('เหตุผลในการปรับสต็อก', 'ตรวจนับสินค้า') || 'ปรับสต็อก';
-    if (variant.stockSeeded) {
-      await enqueueOperation({ type:'adjust-stock', args:{ p_variant_id:variantId, p_mode:mode, p_value:value, p_reason:reason, p_op_ref:newId() } });
-    } else {
-      variant.openingStock = nextStock;
-    }
-    variant.stock = nextStock;
-    bumpDataVersion();
-    await saveState({ products:[product], meta:false }); renderProducts(); renderSaleProducts(); await safeSync();
+    await setStock(product, variant, value, mode, reason);
+    renderProducts(); renderSaleProducts(); await safeSync();
   }
 
   async function compressImageToDataUrl(file) {
@@ -575,7 +640,7 @@ export function createProductManagement({
     });
   }
 
-  async function deleteProductPermanently(productId) {
+  async function deleteProductPermanently(productId, { fromHealth = true } = {}) {
     const index = state.products.findIndex(item => item.id === productId);
     if (index < 0) return;
     const product = state.products[index];
@@ -599,7 +664,7 @@ export function createProductManagement({
     renderProducts();
     renderSaleProducts();
     await safeSync();
-    showProductHealth();
+    if (fromHealth) showProductHealth();
 
     const queued = (await listQueuedOperations()).find(item => item.id === operation.id);
     if (queued?.status === 'failed') alert(`ลบสินค้าออกจากเครื่องแล้ว แต่ฐานข้อมูลปฏิเสธการลบ: ${queued.lastError || 'กรุณาตรวจสอบรายการซิงก์ที่ผิดพลาด'}`);
@@ -914,6 +979,20 @@ export function createProductManagement({
       if (!id) return;
       event.target.checked ? picked.add(id) : picked.delete(id);
       renderProducts();
+    });
+    $('product-table').addEventListener('change', event => {
+      if (event.target.dataset.field) commitCell(event.target);
+    });
+    $('product-table').addEventListener('click', event => { handleTableClick(event).catch(error => alert(error.message || String(error))); });
+    // Enter = ลงแถวถัดไปคอลัมน์เดิม, Esc = คืนค่าเดิม
+    $('product-table').addEventListener('keydown', event => {
+      const field = event.target.dataset.field;
+      if (!field || event.target.tagName !== 'INPUT') return;
+      if (event.key === 'Escape') { const { product } = findVariant(event.target.dataset.variant); if (product) refreshProductCells(product, field); }
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      const next = event.target.closest('tr').nextElementSibling?.querySelector(`[data-field="${field}"]`);
+      if (next) next.focus(); else event.target.blur();
     });
     $('product-table-head').addEventListener('change', event => {
       if (event.target.id !== 'bulk-page') return;
