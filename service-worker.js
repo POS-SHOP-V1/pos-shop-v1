@@ -1,9 +1,9 @@
-// SMART-POS service worker 1.0.1
+// SMART-POS service worker 1.0.2
 // - ไฟล์ของแอป (same-origin): ลองเครือข่ายก่อน แล้วค่อยใช้แคช => ออนไลน์จะได้โค้ดชุดใหม่ครบทุกไฟล์เสมอ (กันโมดูลต่างเวอร์ชันปนกัน)
 //   ออฟไลน์ใช้ชุดที่แคชไว้
 // - สคริปต์จาก CDN ที่แอปใช้ (supabase-js, html5-qrcode): แคชไว้ใช้ตอนออฟไลน์
 // - การเรียก Supabase (API/Storage) ไม่ผ่านตัวนี้เลย
-const CACHE = 'smart-pos-v101-shell';
+const CACHE = 'smart-pos-v102-shell';
 const SHELL = [
   './', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png',
   './src/app.js', './src/core/config.js', './src/core/device.js',

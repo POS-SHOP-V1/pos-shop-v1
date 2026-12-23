@@ -1,5 +1,5 @@
 export const APP_NAME = 'SMART-POS';
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '1.0.2';
 // ชื่อฐานข้อมูลในเครื่องคงเดิมเพื่อให้ข้อมูลและคิวที่ค้างอยู่ยังอยู่ครบ (ย้ายข้อมูลอัตโนมัติตอนเปิดครั้งแรก)
 export const DB_NAME = 'smart-pos-v100';
 export const DB_VERSION = 2;

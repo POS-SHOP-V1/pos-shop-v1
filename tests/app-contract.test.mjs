@@ -17,6 +17,15 @@ test('Every static app element referenced by app.js exists in index.html', () =>
   assert.deepEqual(missing, []);
 });
 
+test('Product table filter controls are visible before the product table', () => {
+  const productPage = html.match(/<section id="page-products"[^>]*>([\s\S]*?)<\/section>/)?.[1];
+  assert.ok(productPage, 'product page exists');
+  for (const id of ['product-group-filter','product-category-filter','product-price-filter','product-cost-filter','product-image-filter']) {
+    assert.ok(productPage.includes(`id="${id}"`), `${id} is rendered on the product page`);
+  }
+  assert.ok(productPage.indexOf('product-filter-clear') < productPage.indexOf('id="product-table"'), 'filters appear before the table');
+});
+
 test('Every RPC called by the new app is declared and granted in the SQL contract', () => {
   const names = [...app.matchAll(/\.rpc\(['"]([a-z0-9_]+)['"]/gi)].map(match => match[1]);
   for (const name of new Set(names)) {
