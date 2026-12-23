@@ -18,7 +18,8 @@ test('Every static app element referenced by app.js exists in index.html', () =>
   const dynamic = new Set([
     'modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done','bulk-page',
     'edit-fraction-enabled','edit-fraction-fields','edit-add-subunit','edit-calculate-price','edit-product-cost','edit-product-margin','edit-product-price',
-    'add-fraction-enabled','add-fraction-fields','add-subunit','add-calculate-price','add-product-cost','add-product-margin','add-product-price'
+    'add-fraction-enabled','add-fraction-fields','add-subunit','add-calculate-price','add-product-cost','add-product-margin','add-product-price',
+    'health-close','health-rescan','health-repair','health-result-list'
   ]);
   const missing = [...new Set(refs)].filter(id => !ids.has(id) && !dynamic.has(id));
   assert.deepEqual(missing, []);
@@ -70,6 +71,15 @@ test('Add and edit subunit buttons activate fractional sale fields', () => {
   assert.match(productFeature, /\$\('edit-add-subunit'\)\?\.addEventListener[\s\S]*?\$\('edit-fraction-enabled'\)\.checked\s*=\s*true/);
   assert.match(productFeature, /กรุณาระบุชื่อหน่วยย่อย/);
   assert.match(productFeature, /เปิดสินค้าแบ่งขายเป็นหน่วยย่อย/);
+});
+
+test('Product health check offers targeted repairs and editable findings', () => {
+  const productPage = html.match(/<section id="page-products"[^>]*>([\s\S]*?)<\/section>/)?.[1];
+  assert.ok(productPage?.includes('id="product-health-check"'));
+  assert.match(productFeature, /inspectProductHealth\(state\.products\)/);
+  assert.match(productFeature, /data-health-edit=/);
+  assert.match(productFeature, /repairProductWhitespace\(state\.products\)/);
+  assert.match(productFeature, /addMissingVariant/);
 });
 
 test('Every RPC called by the new app is declared and granted in the SQL contract', () => {
