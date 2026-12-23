@@ -15,7 +15,7 @@ const worker = readFileSync(resolve(root, 'service-worker.js'), 'utf8');
 test('Every static app element referenced by app.js exists in index.html', () => {
   const refs = [...appSources.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
-  const dynamic = new Set(['modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done']);
+  const dynamic = new Set(['modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done','bulk-page']);
   const missing = [...new Set(refs)].filter(id => !ids.has(id) && !dynamic.has(id));
   assert.deepEqual(missing, []);
 });
@@ -27,6 +27,19 @@ test('Product table filter controls are visible before the product table', () =>
     assert.ok(productPage.includes(`id="${id}"`), `${id} is rendered on the product page`);
   }
   assert.ok(productPage.indexOf('product-filter-clear') < productPage.indexOf('id="product-table"'), 'filters appear before the table');
+});
+
+test('Product table can sort by key fields and customize visible columns', () => {
+  const productPage = html.match(/<section id="page-products"[^>]*>([\s\S]*?)<\/section>/)?.[1];
+  assert.ok(productPage);
+  for (const id of ['product-sort','product-sort-direction','product-column-options','product-table-head']) {
+    assert.ok(productPage.includes(`id="${id}"`), `${id} is available on the product page`);
+  }
+  for (const key of ['name','code','price','stock']) {
+    assert.match(productPage, new RegExp(`<option value="${key}">`), `${key} sort option is available`);
+  }
+  assert.match(productFeature, /rows\.sort\(/);
+  assert.match(productFeature, /localStorage\.setItem\(columnStorageKey/);
 });
 
 test('Bulk product actions include stock, minimum, category, and discontinuation', () => {

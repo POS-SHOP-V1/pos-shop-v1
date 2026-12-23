@@ -1,3 +1,15 @@
+const PRODUCT_COLUMNS = [
+  { id:'name', label:'สินค้า' },
+  { id:'code', label:'รหัส' },
+  { id:'barcode', label:'บาร์โค้ด' },
+  { id:'price', label:'ราคา' },
+  { id:'cost', label:'ราคาทุน' },
+  { id:'stock', label:'คงเหลือ' },
+  { id:'minimum', label:'สต็อกขั้นต่ำ' },
+  { id:'category', label:'หมวดหมู่' },
+  { id:'status', label:'สถานะ' }
+];
+
 export function createProductManagement({
   $, esc, money, newId, roundMoney, debounce, state, addProduct, addCategory,
   saveState, bumpDataVersion, enqueueOperation, listQueuedOperations,
@@ -7,6 +19,14 @@ export function createProductManagement({
   let productPage = 1;
   const picked = new Set();
   let pageIds = [], filteredIds = [];
+  const columnStorageKey = 'smart-pos-product-columns';
+  const defaultColumns = ['name','code','price','stock','status'];
+  const savedColumns = localStorage.getItem(columnStorageKey);
+  let visibleColumns = new Set(savedColumns === null ? defaultColumns : savedColumns.split(',').filter(id => PRODUCT_COLUMNS.some(column => column.id === id)));
+  const savedSort = localStorage.getItem('smart-pos-product-sort');
+  let sortColumn = ['name','code','price','stock'].includes(savedSort) ? savedSort : 'name';
+  let sortDescending = localStorage.getItem('smart-pos-product-sort-direction') === 'desc';
+  const sortCollator = new Intl.Collator('th', { numeric:true, sensitivity:'base' });
 
   function categoryLabel(category) {
     const parent = state.categories.find(item => item.id === category.parentId);
@@ -18,6 +38,18 @@ export function createProductManagement({
     const units = (variant.fractions || []).map(fraction => fraction.name);
     return [names.join(', '), product.minStockAlert ? `ขั้นต่ำ ${product.minStockAlert}` : '', units.length ? `แบ่งขาย: ${units.join(', ')}` : '']
       .filter(Boolean).map(text => ` · ${esc(text)}`).join('');
+  }
+
+  function renderProductColumn(id, {product,variant}) {
+    if (id === 'name') return `<b>${esc(product.name)}</b><div class="muted">${esc(variant.name)}${productMeta(product, variant)}</div>`;
+    if (id === 'code') return esc(product.code || variant.sku || variant.barcode || '-');
+    if (id === 'barcode') return esc(variant.barcode || '-');
+    if (id === 'price') return money(variant.price);
+    if (id === 'cost') return money(variant.costPrice);
+    if (id === 'stock') return Number(variant.stock || 0).toLocaleString('th-TH');
+    if (id === 'minimum') return Number(product.minStockAlert || 0).toLocaleString('th-TH');
+    if (id === 'category') return esc(state.categories.filter(category => (product.categoryIds || []).includes(category.id)).map(categoryLabel).join(', ') || '-');
+    return product.active === false ? 'เลิกขาย' : 'กำลังขาย';
   }
 
   function updateBulkBar() {
@@ -162,8 +194,21 @@ export function createProductManagement({
     return !text || !Number.isFinite(Number(text)) || Number(text) <= 0;
   }
 
+  function renderColumnOptions() {
+    $('product-column-options').innerHTML = PRODUCT_COLUMNS.map(column =>
+      `<label><input type="checkbox" data-product-column="${column.id}" ${visibleColumns.has(column.id) ? 'checked' : ''}> ${esc(column.label)}</label>`
+    ).join('');
+  }
+
+  function renderProductTableHead() {
+    $('product-table-head').innerHTML = '<th><input type="checkbox" id="bulk-page" aria-label="เลือกทั้งหน้า" style="width:22px;height:22px"></th>' +
+      PRODUCT_COLUMNS.filter(column => visibleColumns.has(column.id)).map(column => `<th>${esc(column.label)}</th>`).join('') +
+      '<th>จัดการ</th>';
+  }
+
   function renderProducts() {
     renderProductFilterOptions();
+    renderProductTableHead();
     const query = ($('product-filter').value || '').trim().toLocaleLowerCase('th');
     const groupId = $('product-group-filter').value;
     const categoryId = $('product-category-filter').value;
@@ -181,11 +226,19 @@ export function createProductManagement({
       (costFilter !== 'missing' || isMissingPrice(variant.costPrice)) &&
       (!imageFilter || (imageFilter === 'has-image' ? !!String(product.imageUrl || '').trim() : !String(product.imageUrl || '').trim()))
     );
+    rows.sort((a, b) => {
+      const getValue = row => sortColumn === 'name' ? row.product.name : sortColumn === 'code' ? row.product.code || row.variant.sku || row.variant.barcode : row.variant[sortColumn];
+      const left = getValue(a), right = getValue(b);
+      const comparison = sortColumn === 'price' || sortColumn === 'stock'
+        ? Number(left || 0) - Number(right || 0)
+        : sortCollator.compare(String(left || ''), String(right || ''));
+      return (sortDescending ? -comparison : comparison);
+    });
     const pageSize = Number($('product-page-size').value || 25);
     const pageCount = Math.max(1,Math.ceil(rows.length / pageSize));
     productPage = Math.min(productPage,pageCount);
     const visible = rows.slice((productPage-1)*pageSize,productPage*pageSize);
-    $('product-table').innerHTML = visible.map(({product,variant}) => `<tr><td><input type="checkbox" data-pick="${esc(product.id)}" ${picked.has(product.id) ? 'checked' : ''} style="width:22px;height:22px"></td><td><b>${esc(product.name)}</b><div class="muted">${esc(variant.name)}${productMeta(product, variant)}</div></td><td>${esc(product.code || variant.sku || variant.barcode || '-')}</td><td>${money(variant.price)}</td><td>${Number(variant.stock || 0).toLocaleString('th-TH')}</td><td>${product.active === false ? 'เลิกขาย' : 'กำลังขาย'}</td><td><div class="row"><button class="btn small" data-edit-product="${esc(product.id)}">แก้ไข</button>${variant.active !== false ? `<button class="btn small" data-adjust-stock="${esc(variant.id)}">ปรับสต็อก</button>` : ''}<button class="btn small ${product.active === false ? '' : 'danger'}" data-toggle-product="${esc(product.id)}" data-active="${product.active === false ? 'true' : 'false'}">${product.active === false ? 'เปิดขาย' : 'เลิกขาย'}</button></div></td></tr>`).join('') || '<tr><td colspan="7" class="empty">ไม่มีสินค้า</td></tr>';
+    $('product-table').innerHTML = visible.map(row => `<tr><td><input type="checkbox" data-pick="${esc(row.product.id)}" ${picked.has(row.product.id) ? 'checked' : ''} style="width:22px;height:22px"></td>${PRODUCT_COLUMNS.filter(column => visibleColumns.has(column.id)).map(column => `<td>${renderProductColumn(column.id, row)}</td>`).join('')}<td><div class="row"><button class="btn small" data-edit-product="${esc(row.product.id)}">แก้ไข</button>${row.variant.active !== false ? `<button class="btn small" data-adjust-stock="${esc(row.variant.id)}">ปรับสต็อก</button>` : ''}<button class="btn small ${row.product.active === false ? '' : 'danger'}" data-toggle-product="${esc(row.product.id)}" data-active="${row.product.active === false ? 'true' : 'false'}">${row.product.active === false ? 'เปิดขาย' : 'เลิกขาย'}</button></div></td></tr>`).join('') || `<tr><td colspan="${visibleColumns.size + 2}" class="empty">ไม่มีสินค้า</td></tr>`;
     pageIds = visible.map(row => row.product.id);
     filteredIds = rows.map(row => row.product.id);
     updateBulkBar();
@@ -353,6 +406,31 @@ export function createProductManagement({
   }
 
   function init() {
+    renderColumnOptions();
+    $('product-sort').value = sortColumn;
+    $('product-sort-direction').textContent = sortDescending ? '↓ มากไปน้อย' : '↑ น้อยไปมาก';
+    $('product-sort-direction').setAttribute('aria-label', sortDescending ? 'เรียงจากมากไปน้อย' : 'เรียงจากน้อยไปมาก');
+    $('product-sort').addEventListener('change', event => {
+      sortColumn = event.target.value;
+      localStorage.setItem('smart-pos-product-sort', sortColumn);
+      productPage = 1;
+      renderProducts();
+    });
+    $('product-sort-direction').addEventListener('click', () => {
+      sortDescending = !sortDescending;
+      localStorage.setItem('smart-pos-product-sort-direction', sortDescending ? 'desc' : 'asc');
+      $('product-sort-direction').textContent = sortDescending ? '↓ มากไปน้อย' : '↑ น้อยไปมาก';
+      $('product-sort-direction').setAttribute('aria-label', sortDescending ? 'เรียงจากมากไปน้อย' : 'เรียงจากน้อยไปมาก');
+      productPage = 1;
+      renderProducts();
+    });
+    $('product-column-options').addEventListener('change', event => {
+      const columnId = event.target.dataset.productColumn;
+      if (!columnId) return;
+      event.target.checked ? visibleColumns.add(columnId) : visibleColumns.delete(columnId);
+      localStorage.setItem(columnStorageKey, [...visibleColumns].join(','));
+      renderProducts();
+    });
     $('product-filter').addEventListener('input', debounce(() => { productPage = 1; renderProducts(); }, 250));
     ['product-group-filter','product-category-filter','product-status-filter','product-price-filter','product-cost-filter','product-image-filter'].forEach(id => {
       $(id).addEventListener('change', () => { productPage = 1; renderProducts(); });
@@ -372,7 +450,11 @@ export function createProductManagement({
       event.target.checked ? picked.add(id) : picked.delete(id);
       renderProducts();
     });
-    $('bulk-page').onchange = event => { pageIds.forEach(id => event.target.checked ? picked.add(id) : picked.delete(id)); renderProducts(); };
+    $('product-table-head').addEventListener('change', event => {
+      if (event.target.id !== 'bulk-page') return;
+      pageIds.forEach(id => event.target.checked ? picked.add(id) : picked.delete(id));
+      renderProducts();
+    });
     $('bulk-all').onclick = () => { filteredIds.forEach(id => picked.add(id)); renderProducts(); };
     $('bulk-clear').onclick = () => { picked.clear(); renderProducts(); };
     document.querySelectorAll('[data-bulk]').forEach(button => button.onclick = () => openBulk(button.dataset.bulk).catch(error => alert(error.message || String(error))));
