@@ -59,6 +59,7 @@
           <div class="row" style="flex-wrap:wrap">
             <label class="stack" style="flex:1;min-width:145px;font-size:12px">กลุ่ม<select id="product-group-filter" class="field"><option value="">ทุกกลุ่ม</option></select></label>
             <label class="stack" style="flex:1;min-width:145px;font-size:12px">หมวดหมู่<select id="product-category-filter" class="field"><option value="">ทุกหมวดหมู่</option></select></label>
+            <label class="stack" style="flex:1;min-width:145px;font-size:12px">สถานะ<select id="product-status-filter" class="field"><option value="">ทุกสถานะ</option><option value="active">กำลังขาย</option><option value="inactive">เลิกขาย</option></select></label>
             <label class="stack" style="flex:1;min-width:145px;font-size:12px">ราคาขาย<select id="product-price-filter" class="field"><option value="">ทั้งหมด</option><option value="missing">ไม่มีราคาขาย</option></select></label>
             <label class="stack" style="flex:1;min-width:145px;font-size:12px">ราคาทุน<select id="product-cost-filter" class="field"><option value="">ทั้งหมด</option><option value="missing">ไม่มีราคาทุน</option></select></label>
             <label class="stack" style="flex:1;min-width:145px;font-size:12px">รูปสินค้า<select id="product-image-filter" class="field"><option value="">ทั้งหมด</option><option value="has-image">มีรูป</option><option value="no-image">ไม่มีรูป</option></select></label>
@@ -67,9 +68,9 @@
         </div>
         <div class="card stack" style="margin-bottom:10px;padding:10px">
           <div class="row" style="flex-wrap:wrap"><button class="btn small" id="bulk-all">เลือกทั้งหมดที่ค้นพบ</button><button class="btn small" id="bulk-clear">ล้างการเลือก</button><b id="bulk-count">เลือก 0 สินค้า</b></div>
-          <div class="row" style="flex-wrap:wrap"><button class="btn small primary" data-bulk="category">กลุ่ม / หมวดหมู่</button><button class="btn small primary" data-bulk="min">ตั้งสต็อกขั้นต่ำ</button><button class="btn small primary" data-bulk="fraction">เพิ่มหน่วยย่อย</button></div>
+          <div class="row" style="flex-wrap:wrap"><button class="btn small primary" data-bulk="stock">ตั้งจำนวนเริ่มต้น / คงเหลือ</button><button class="btn small primary" data-bulk="min">ตั้งสต็อกขั้นต่ำ</button><button class="btn small primary" data-bulk="category">กลุ่ม / หมวดหมู่</button><button class="btn small danger" data-bulk="deactivate">เลิกขาย</button><button class="btn small primary" data-bulk="fraction">เพิ่มหน่วยย่อย</button></div>
         </div>
-        <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="bulk-page" aria-label="เลือกทั้งหน้า" style="width:22px;height:22px"></th><th>สินค้า</th><th>รหัส</th><th>ราคา</th><th>สต็อก</th><th>จัดการ</th></tr></thead><tbody id="product-table"></tbody></table></div><div class="row between" style="margin-top:8px"><span id="product-page-label" class="muted" style="font-size:12px"></span><div class="row"><button class="btn small" id="product-page-prev">ก่อนหน้า</button><button class="btn small" id="product-page-next">ถัดไป</button></div></div>
+        <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="bulk-page" aria-label="เลือกทั้งหน้า" style="width:22px;height:22px"></th><th>สินค้า</th><th>รหัส</th><th>ราคา</th><th>สต็อก</th><th>สถานะ</th><th>จัดการ</th></tr></thead><tbody id="product-table"></tbody></table></div><div class="row between" style="margin-top:8px"><span id="product-page-label" class="muted" style="font-size:12px"></span><div class="row"><button class="btn small" id="product-page-prev">ก่อนหน้า</button><button class="btn small" id="product-page-next">ถัดไป</button></div></div>
       </section>
       <section id="page-customers" class="page">
         <div class="section-head"><h1>ลูกค้าและยอดค้าง</h1><button class="btn primary" id="customer-add">+ เพิ่มลูกค้า</button></div>

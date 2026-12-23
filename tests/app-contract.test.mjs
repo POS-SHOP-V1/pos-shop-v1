@@ -6,11 +6,14 @@ import { resolve } from 'node:path';
 const root = resolve(new URL('..', import.meta.url).pathname);
 const html = readFileSync(resolve(root, 'index.html'), 'utf8');
 const app = readFileSync(resolve(root, 'src/app.js'), 'utf8');
+const productFeature = readFileSync(resolve(root, 'src/features/product-management.js'), 'utf8');
+const reportsFeature = readFileSync(resolve(root, 'src/features/reports.js'), 'utf8');
+const appSources = `${app}\n${productFeature}\n${reportsFeature}`;
 const sql = readFileSync(resolve(root, 'SMART-POS-v1.0.0-FULL-INSTALL.sql'), 'utf8').toLowerCase();
 const worker = readFileSync(resolve(root, 'service-worker.js'), 'utf8');
 
 test('Every static app element referenced by app.js exists in index.html', () => {
-  const refs = [...app.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
+  const refs = [...appSources.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
   const dynamic = new Set(['modal-close','data-form','form-error','barcode-reader','scanner-close','sync-fail-close','sync-fail-list','receipt-print','image-progress','image-done']);
   const missing = [...new Set(refs)].filter(id => !ids.has(id) && !dynamic.has(id));
@@ -20,14 +23,25 @@ test('Every static app element referenced by app.js exists in index.html', () =>
 test('Product table filter controls are visible before the product table', () => {
   const productPage = html.match(/<section id="page-products"[^>]*>([\s\S]*?)<\/section>/)?.[1];
   assert.ok(productPage, 'product page exists');
-  for (const id of ['product-group-filter','product-category-filter','product-price-filter','product-cost-filter','product-image-filter']) {
+  for (const id of ['product-group-filter','product-category-filter','product-status-filter','product-price-filter','product-cost-filter','product-image-filter']) {
     assert.ok(productPage.includes(`id="${id}"`), `${id} is rendered on the product page`);
   }
   assert.ok(productPage.indexOf('product-filter-clear') < productPage.indexOf('id="product-table"'), 'filters appear before the table');
 });
 
+test('Bulk product actions include stock, minimum, category, and discontinuation', () => {
+  const productPage = html.match(/<section id="page-products"[^>]*>([\s\S]*?)<\/section>/)?.[1];
+  assert.ok(productPage);
+  for (const action of ['stock','min','category','deactivate']) {
+    assert.ok(productPage.includes(`data-bulk="${action}"`), `${action} bulk action is available`);
+  }
+  assert.match(productFeature, /stockSeeded[\s\S]*?openingStock\s*=\s*value/);
+  assert.match(productFeature, /p_mode:'SET', p_value:value/);
+  assert.match(productFeature, /state\.products\.flatMap\(product => \(product\.variants \|\| \[\]\)\.map/);
+});
+
 test('Every RPC called by the new app is declared and granted in the SQL contract', () => {
-  const names = [...app.matchAll(/\.rpc\(['"]([a-z0-9_]+)['"]/gi)].map(match => match[1]);
+  const names = [...appSources.matchAll(/\.rpc\(['"]([a-z0-9_]+)['"]/gi)].map(match => match[1]);
   for (const name of new Set(names)) {
     assert.match(sql, new RegExp(`create or replace function public\\.${name}\\(`), `${name} declaration missing`);
     assert.match(sql, new RegExp(`grant execute on function public\\.${name}\\(`), `${name} grant missing`);
@@ -42,6 +56,14 @@ test('PWA shell precache references files that exist', () => {
     const relative = asset === './' ? 'index.html' : asset.replace(/^\.\//, '');
     assert.ok(existsSync(resolve(root, relative)), `precache asset missing: ${asset}`);
   }
+});
+
+test('Product management is initialized as a feature module', () => {
+  assert.match(app, /createProductManagement/);
+  assert.match(app, /productManagement\.init\(\)/);
+  assert.match(worker, /\.\/src\/features\/product-management\.js/);
+  assert.match(app, /createReportsFeature/);
+  assert.match(worker, /\.\/src\/features\/reports\.js/);
 });
 
 test('Clean rewrite does not load the previous monolithic HTML or legacy runtime layers', () => {
